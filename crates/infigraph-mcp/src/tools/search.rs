@@ -50,6 +50,79 @@ struct CachedSearchData {
     symbol_embeddings: Arc<Vec<(String, Vec<f32>)>>,
 }
 
+/// Bare symbol name (`row[1]`) for a symbol id (`row[0]`).
+fn row_name_of(rows: &[Vec<String>], symbol_id: &str) -> Option<String> {
+    rows.iter()
+        .find(|row| row[0] == symbol_id)
+        .and_then(|row| row.get(1))
+        .cloned()
+}
+
+fn escape_regex_literal(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            if r"\.+*?()|[]{}^$-".contains(c) {
+                vec!['\\', c]
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
+/// Build the grep pattern for the text leg of a unified search.
+///
+/// Escaping the WHOLE query as one literal makes any multi-word search match
+/// nothing: `"kEEFExceedMaxEntity exceed max entity efile limit"` became a
+/// single literal string that appears in no file, so the text leg silently
+/// returned zero while the vector leg answered alone -- producing confident,
+/// entirely irrelevant results.
+///
+/// Instead, search for the query's *tokens* as an alternation. When the query
+/// contains identifier-shaped tokens (CamelCase, snake_case, a `k`-constant,
+/// anything with an underscore or digit), prefer those and drop ordinary prose
+/// words: a user pasting an exact symbol plus a description wants the symbol,
+/// not every line containing "max".
+fn build_grep_pattern(query: &str) -> String {
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.len() <= 1 {
+        return escape_regex_literal(query);
+    }
+
+    let is_identifier_shaped = |t: &str| -> bool {
+        t.len() >= 3
+            && (t.contains('_')
+                || t.chars().any(|c| c.is_ascii_digit())
+                // mixed case => CamelCase / kConstant
+                || (t.chars().any(|c| c.is_ascii_uppercase())
+                    && t.chars().any(|c| c.is_ascii_lowercase())))
+    };
+
+    let identifiers: Vec<&str> = tokens
+        .iter()
+        .copied()
+        .filter(|t| is_identifier_shaped(t))
+        .collect();
+
+    let chosen: Vec<&str> = if identifiers.is_empty() {
+        // No identifier-shaped token: fall back to all tokens of a useful
+        // length, so ordinary prose queries still find something.
+        tokens.iter().copied().filter(|t| t.len() >= 3).collect()
+    } else {
+        identifiers
+    };
+
+    if chosen.is_empty() {
+        escape_regex_literal(query)
+    } else {
+        chosen
+            .iter()
+            .map(|t| escape_regex_literal(t))
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+}
+
 fn is_remote_mode() -> bool {
     #[cfg(feature = "remote")]
     {
@@ -334,16 +407,7 @@ pub fn tool_search(args: &Value) -> Result<String> {
             .unwrap_or(query)
             .to_string()
     } else {
-        query
-            .chars()
-            .flat_map(|c| {
-                if r"\.+*?()|[]{}^$-".contains(c) {
-                    vec!['\\', c]
-                } else {
-                    vec![c]
-                }
-            })
-            .collect::<String>()
+        build_grep_pattern(query)
     };
     let grep_results =
         infigraph_core::search::grep_search(&root, &grep_pattern, file_pattern, limit)
@@ -365,10 +429,58 @@ pub fn tool_search(args: &Value) -> Result<String> {
         Vec<&infigraph_core::search::GrepMatch>,
     > = std::collections::HashMap::new();
     let mut grep_standalone: Vec<&infigraph_core::search::GrepMatch> = Vec::new();
+    // A literal text hit is the strongest signal there is -- the user's term
+    // is verbatim in the file. A flat +0.05 could never lift an exact match
+    // over unrelated symbols scoring 0.85 on vector similarity alone, so
+    // searching for an exact identifier returned semantic noise and buried the
+    // real definition. Boost proportionally to how exactly the symbol's own
+    // name matches the query.
+    let query_lower = query.to_lowercase();
+    let query_tokens: Vec<&str> = query_lower.split_whitespace().collect();
+
     for gm in &grep_results {
         if let Some(sym_id) = find_containing_symbol(&intervals, &gm.file, gm.line_number) {
+            let sym_name = row_name_of(&rows, sym_id).unwrap_or_default();
+            let name_lower = sym_name.to_lowercase();
+            let boost = if !name_lower.is_empty() && query_tokens.iter().any(|t| *t == name_lower) {
+                // Symbol name IS one of the query terms -- exact hit.
+                1.0
+            } else if !name_lower.is_empty()
+                && query_tokens
+                    .iter()
+                    .any(|t| t.contains(&name_lower) || name_lower.contains(*t))
+            {
+                0.5
+            } else {
+                0.05
+            };
+
+            // Boosting alone could only reorder symbols the vector/BM25 legs
+            // had already surfaced. When neither leg ranked the symbol the user
+            // literally named -- the common case for a domain identifier like
+            // `kEEFExceedMaxEntity`, whose embedding sits nowhere near the
+            // query's -- there was nothing in `merged` to boost, so the exact
+            // definition never appeared among the symbol results at all. Insert
+            // it instead: a verbatim text hit is independent evidence that the
+            // symbol is relevant, regardless of what the other legs thought.
             if let Some(sr) = merged.get_mut(sym_id) {
-                sr.score += 0.05;
+                sr.score += boost;
+            } else if boost > 0.05 {
+                if let Some(row) = rows.iter().find(|r| r[0] == sym_id) {
+                    merged.insert(
+                        sym_id.to_string(),
+                        infigraph_core::search::SearchResult {
+                            symbol_id: sym_id.to_string(),
+                            name: row.get(1).cloned().unwrap_or_default(),
+                            kind: row.get(2).cloned().unwrap_or_default(),
+                            file: row.get(3).cloned().unwrap_or_default(),
+                            score: boost,
+                            bm25_score: 0.0,
+                            vector_score: 0.0,
+                            docstring: row.get(4).filter(|s| !s.is_empty()).cloned(),
+                        },
+                    );
+                }
             }
             grep_by_symbol
                 .entry(sym_id.to_string())
@@ -437,11 +549,17 @@ pub fn tool_search(args: &Value) -> Result<String> {
         rows.iter().map(|row| (row[0].as_str(), row)).collect();
 
     // Format output
+    // Count ALL literal hits, not just the ones that fell outside a symbol's
+    // line range. Reporting only `grep_standalone` meant a term appearing
+    // inside indexed functions was reported as "0 text matches" even though
+    // the text leg had found it -- indistinguishable from the leg not firing
+    // at all, and actively misleading when the hits were the ones the user
+    // wanted.
     let mut out = format!(
         "Search: '{}' ({} symbol results, {} text matches)\n\n",
         query,
         symbol_results.len(),
-        grep_standalone.len()
+        grep_results.len()
     );
 
     for r in &symbol_results {
@@ -475,14 +593,33 @@ pub fn tool_search(args: &Value) -> Result<String> {
         }
     }
 
-    if !grep_standalone.is_empty() {
+    // Show every literal hit. Previously only `grep_standalone` was printed,
+    // so a match inside an indexed function was found, silently dropped from
+    // both the count and the output, and the user saw "0 text matches" for a
+    // string that is verbatim in their code. Standalone hits come first (they
+    // are not represented anywhere else in the output), then the ones that
+    // correlate to a symbol.
+    if !grep_results.is_empty() {
         out.push_str("\n---\nText matches:\n");
-        for gm in grep_standalone.iter().take(limit) {
+        let correlated = grep_by_symbol.values().flatten().copied();
+        let ordered: Vec<&infigraph_core::search::GrepMatch> = grep_standalone
+            .iter()
+            .copied()
+            .chain(correlated)
+            .take(limit)
+            .collect();
+        for gm in ordered {
             out.push_str(&format!(
                 "{}:{}: {}\n",
                 gm.file,
                 gm.line_number,
                 gm.line_text.trim()
+            ));
+        }
+        if grep_results.len() > limit {
+            out.push_str(&format!(
+                "  ... {} more text matches (raise limit to see all)\n",
+                grep_results.len() - limit
             ));
         }
     }
@@ -747,4 +884,137 @@ pub fn tool_semantic_search(args: &Value) -> Result<String> {
         out.push_str("No results found.");
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_grep_pattern, row_name_of};
+
+    /// Run the built pattern through the SAME grep path production uses, over
+    /// a temp file containing `line`. Exercises pattern construction and the
+    /// text leg together rather than just asserting on a string.
+    fn matches(query: &str, line: &str) -> bool {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("probe.cpp"), format!("{line}\n")).unwrap();
+        let pat = build_grep_pattern(query);
+        let hits = infigraph_core::search::grep_search(dir.path(), &pat, None, 50)
+            .unwrap_or_else(|e| panic!("pattern {pat:?} from {query:?} failed: {e}"));
+        !hits.is_empty()
+    }
+
+    /// True when the built pattern is a valid regex the grep leg accepts.
+    fn compiles(query: &str) -> bool {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("probe.txt"), "placeholder\n").unwrap();
+        let pat = build_grep_pattern(query);
+        infigraph_core::search::grep_search(dir.path(), &pat, None, 5).is_ok()
+    }
+
+    #[test]
+    fn single_token_query_is_a_plain_literal() {
+        assert_eq!(
+            build_grep_pattern("kEEFExceedMaxEntity"),
+            "kEEFExceedMaxEntity"
+        );
+        assert!(matches(
+            "kEEFExceedMaxEntity",
+            "         error = kEEFExceedMaxEntity_;"
+        ));
+    }
+
+    #[test]
+    fn multi_word_query_still_finds_the_identifier() {
+        // Regression: the whole query was escaped as ONE literal, so this
+        // matched nothing and the text leg reported 0 matches while the vector
+        // leg answered alone with unrelated results.
+        let q = "kEEFExceedMaxEntity exceed max entity efile limit";
+        assert!(
+            matches(q, "         error = kEEFExceedMaxEntity_;"),
+            "pattern was {:?}",
+            build_grep_pattern(q)
+        );
+        assert!(matches(
+            q,
+            " #define kEEFExceedMaxEntity               11676 /* EF: ... */"
+        ));
+    }
+
+    #[test]
+    fn prose_words_are_dropped_when_an_identifier_is_present() {
+        // "max"/"limit" must not drag in every unrelated line that mentions
+        // them -- the identifier is what the user is after.
+        let pat = build_grep_pattern("kEEFExceedMaxEntity exceed max entity efile limit");
+        assert!(pat.contains("kEEFExceedMaxEntity"));
+        assert!(!pat.split('|').any(|t| t == "max"));
+        assert!(!pat.split('|').any(|t| t == "limit"));
+        assert!(!pat.split('|').any(|t| t == "exceed"));
+    }
+
+    #[test]
+    fn identifier_shapes_are_recognized() {
+        // snake_case, CamelCase, and digit-bearing tokens all count.
+        for q in [
+            "some_snake_case other words here",
+            "SomeCamelCase other words here",
+            "utf8Decode other words here",
+        ] {
+            let pat = build_grep_pattern(q);
+            assert!(
+                !pat.split('|').any(|t| t == "other" || t == "words"),
+                "prose leaked into {pat:?} for {q:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pure_prose_query_falls_back_to_all_useful_tokens() {
+        // No identifier-shaped token: keep the words, or the text leg would
+        // return nothing at all for a natural-language search.
+        let pat = build_grep_pattern("parse the config file");
+        assert!(matches("parse the config file", "// parse the config file"));
+        assert!(pat.contains("parse"));
+        assert!(pat.contains("config"));
+        // Tokens under 3 chars are dropped as noise; "the" is 3 and survives,
+        // which is acceptable for a pure-prose fallback (no identifier exists
+        // to prefer, so breadth beats precision here).
+        let pat_short = build_grep_pattern("go to my db now");
+        assert!(!pat_short.split('|').any(|t| t == "go"));
+        assert!(!pat_short.split('|').any(|t| t == "to"));
+        assert!(!pat_short.split('|').any(|t| t == "db"));
+        assert!(pat_short.split('|').any(|t| t == "now"));
+    }
+
+    #[test]
+    fn regex_metacharacters_are_escaped_per_token() {
+        // A token containing regex syntax must not blow up compilation.
+        let pat = build_grep_pattern("foo(bar) some_ident");
+        assert!(
+            compiles("foo(bar) some_ident"),
+            "pattern {pat:?} failed to compile"
+        );
+    }
+
+    #[test]
+    fn empty_and_whitespace_queries_do_not_panic() {
+        assert!(compiles(""));
+        assert!(compiles("   "));
+    }
+
+    #[test]
+    fn row_name_lookup_returns_the_bare_name() {
+        let rows = vec![
+            vec![
+                "f.h::kFoo".to_string(),
+                "kFoo".to_string(),
+                "Variable".to_string(),
+            ],
+            vec![
+                "f.h::Bar".to_string(),
+                "Bar".to_string(),
+                "Class".to_string(),
+            ],
+        ];
+        assert_eq!(row_name_of(&rows, "f.h::kFoo"), Some("kFoo".to_string()));
+        assert_eq!(row_name_of(&rows, "nope"), None);
+    }
 }
