@@ -321,6 +321,28 @@ fn resolve_with_map(
                 .map(|s| (s.name.as_str(), s.id.as_str()))
                 .collect();
 
+            // Class/struct-like symbols declared in this file. Used below to
+            // tell a receiver that names a *local type* (`Helper.run()` where
+            // `Helper` is defined here) apart from one that names an opaque
+            // local variable (`chain.filter()`). The former is still a
+            // same-file call and must keep the local short-circuit; the latter
+            // has to fall through to the receiver-aware strategies.
+            let local_class_names: std::collections::HashSet<&str> = ext
+                .symbols
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.kind,
+                        crate::model::SymbolKind::Class
+                            | crate::model::SymbolKind::Struct
+                            | crate::model::SymbolKind::Interface
+                            | crate::model::SymbolKind::Trait
+                            | crate::model::SymbolKind::Enum
+                    )
+                })
+                .map(|s| s.name.as_str())
+                .collect();
+
             let imported_stems: std::collections::HashSet<String> = ext
                 .relations
                 .iter()
@@ -358,7 +380,33 @@ fn resolve_with_map(
                     None | Some("this") | Some("self")
                 );
 
-                if is_self_receiver {
+                // A receiver naming a class/struct declared in *this* file is
+                // still a same-file call, so it keeps the local short-circuit
+                // (`Helper.run()`, `Helper::run()` where `Helper` is local).
+                // Without this, such calls fell through to Strategy 2 below —
+                // whose `cross_file` filter deliberately excludes same-file
+                // candidates — so the only survivors were same-named symbols in
+                // *other* files, adding a second, wrong CALLS edge alongside
+                // the correct one that store_bulk.rs already wrote. That
+                // inflated `resolved` counts and corrupted trace_callers /
+                // transitive_impact for every common method name (`get`, `run`,
+                // `close`, `filter`). An opaque local variable receiver
+                // (`chain.filter()`) is still excluded here and still falls
+                // through, which is the case the is_self_receiver narrowing was
+                // originally added for.
+                let receiver_is_local_type = rel
+                    .receiver
+                    .as_deref()
+                    .map(str::trim)
+                    .map(|r| {
+                        // Accept a qualified receiver's final segment too, so
+                        // `ns::Helper` / `Outer.Helper` match a local `Helper`.
+                        let base = r.rsplit(['.', ':']).next().unwrap_or(r);
+                        local_class_names.contains(base)
+                    })
+                    .unwrap_or(false);
+
+                if is_self_receiver || receiver_is_local_type {
                     if let Some(&target_id) = local_callables.get(target_name) {
                         // Target resolves locally by bare name. Normally the
                         // initial bulk write (store_bulk.rs) already created this

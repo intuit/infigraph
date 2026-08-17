@@ -45,8 +45,77 @@ fn xaml_referenced_names(project_root: &str) -> std::collections::HashSet<String
     names
 }
 
+/// True when `name` appears in XAML markup as an actual *reference* — a
+/// binding, a command, or an event-handler attribute value — rather than as an
+/// incidental substring.
+///
+/// A plain `blob.contains(name)` is far too loose: short, generic names
+/// (`Close`, `Add`, `Text`, `Name`, `Get`, `Id`) occur inside `xmlns` URIs,
+/// element names, and attribute *names* in essentially every XAML file, so the
+/// filter marked nearly every candidate reachable and silently suppressed most
+/// legitimate dead-code findings on any WPF repo. Dead-code detection is
+/// precisely where a silent false negative costs more than a false positive.
+///
+/// Still deliberately a text heuristic, not markup parsing (see
+/// `xaml_referenced_names`): it requires the match to sit at a word boundary
+/// *and* to look like a reference site. Errs toward "reachable" on genuine
+/// binding syntax, but no longer on arbitrary substrings.
 fn is_xaml_referenced(name: &str, xaml_blobs: &std::collections::HashSet<String>) -> bool {
-    xaml_blobs.iter().any(|blob| blob.contains(name))
+    // Very short names carry no signal in a text search — a 1-2 char match is
+    // noise in any real markup file. Treat them as unreferenced rather than
+    // suppressing them project-wide.
+    if name.len() < 3 {
+        return false;
+    }
+    xaml_blobs
+        .iter()
+        .any(|blob| xaml_blob_references(blob, name))
+}
+
+/// Scan one XAML file's text for a word-boundary occurrence of `name` that is
+/// positioned like a reference: inside a `{Binding ...}`/`{x:Static ...}`
+/// expression, or as an attribute *value* (`Click="Name"`, `Command="Name"`).
+/// An occurrence appearing as an attribute name or element tag is ignored.
+fn xaml_blob_references(blob: &str, name: &str) -> bool {
+    let bytes = blob.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    for (idx, _) in blob.match_indices(name) {
+        // Word-boundary check — reject `Close` inside `CloseAllWindows`.
+        let before_ok = idx == 0 || !is_ident(bytes[idx - 1]);
+        let after_idx = idx + name.len();
+        let after_ok = after_idx >= bytes.len() || !is_ident(bytes[after_idx]);
+        if !before_ok || !after_ok {
+            continue;
+        }
+
+        // Reference-shaped position check. Look back over the immediately
+        // preceding characters (skipping markup-expression punctuation) for
+        // either an opening `{` (binding/static expression) or a `="`/`='`
+        // (attribute value).
+        let head = &blob[..idx];
+        let trimmed = head.trim_end_matches([' ', '\t', '\r', '\n']);
+        let in_expression = {
+            // Walk back to the nearest unclosed `{` on this line-ish window.
+            let window_start = trimmed.len().saturating_sub(200);
+            let window = &trimmed[window_start..];
+            match (window.rfind('{'), window.rfind('}')) {
+                (Some(open), Some(close)) => open > close,
+                (Some(_), None) => true,
+                _ => false,
+            }
+        };
+        // Require the quote to be the *opening* one, i.e. immediately preceded
+        // by `=`. Accepting a bare trailing quote also matched the character
+        // that *closes* a previous attribute, so `Name` in `Title="Main"
+        // Name="root"` counted as a reference to a `Name` symbol.
+        let is_attr_value = trimmed.ends_with("=\"") || trimmed.ends_with("='");
+
+        if in_expression || is_attr_value {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn tool_detect_dead_code(args: &Value) -> Result<String> {
@@ -310,4 +379,82 @@ pub fn tool_detect_clusters(args: &Value) -> Result<String> {
 
     let stats = infigraph_core::cluster::detect_clusters(backend)?;
     Ok(format!("{}", stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_xaml_referenced;
+    use std::collections::HashSet;
+
+    fn blobs(xs: &[&str]) -> HashSet<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A realistic XAML preamble. Under the old `blob.contains(name)` check,
+    /// every generic name below matched something in here — namespace URIs,
+    /// element names, or attribute names — so nearly all dead-code candidates
+    /// were suppressed on any WPF repo.
+    const PREAMBLE: &str = r#"<Window
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:MyApp.Views"
+        Title="Main" Name="root">
+        <Grid><TextBlock Text="hello" /></Grid>
+    </Window>"#;
+
+    #[test]
+    fn generic_names_are_not_matched_by_incidental_substrings() {
+        let b = blobs(&[PREAMBLE]);
+        // "Text" appears as an attribute name, "Name" as an attribute name,
+        // "Grid"/"Window" as element names, "schemas" inside a URI.
+        for name in ["Text", "Name", "Grid", "Window", "Title", "presentation"] {
+            assert!(
+                !is_xaml_referenced(name, &b),
+                "{name} should not count as a markup reference"
+            );
+        }
+    }
+
+    #[test]
+    fn binding_and_command_expressions_count_as_references() {
+        let b = blobs(&[r#"<Button Command="{Binding SaveCommand}" />"#]);
+        assert!(is_xaml_referenced("SaveCommand", &b));
+
+        let b = blobs(&[r#"<Button Command="{x:Static local:Cmds.DoThing}" />"#]);
+        assert!(is_xaml_referenced("DoThing", &b));
+    }
+
+    #[test]
+    fn event_handler_attribute_values_count_as_references() {
+        let b = blobs(&[r#"<Button Click="OnSaveClicked" Loaded="HandleLoaded" />"#]);
+        assert!(is_xaml_referenced("OnSaveClicked", &b));
+        assert!(is_xaml_referenced("HandleLoaded", &b));
+    }
+
+    #[test]
+    fn word_boundary_is_required() {
+        // `CloseAllWindows` must not make a distinct `Close` method look alive.
+        let b = blobs(&[r#"<Button Click="CloseAllWindows" />"#]);
+        assert!(!is_xaml_referenced("Close", &b));
+        assert!(is_xaml_referenced("CloseAllWindows", &b));
+    }
+
+    #[test]
+    fn very_short_names_carry_no_signal() {
+        let b = blobs(&[r#"<Button Click="Go" Command="{Binding X}" />"#]);
+        assert!(!is_xaml_referenced("Go", &b));
+        assert!(!is_xaml_referenced("X", &b));
+    }
+
+    #[test]
+    fn real_reference_still_found_amid_a_full_document() {
+        let doc = format!(
+            r#"{PREAMBLE}
+            <Button Click="ExecuteCrashManagedBackground" />"#
+        );
+        let b = blobs(&[doc.as_str()]);
+        assert!(is_xaml_referenced("ExecuteCrashManagedBackground", &b));
+        // ...while the incidental names in the same document stay unmatched.
+        assert!(!is_xaml_referenced("Text", &b));
+    }
 }

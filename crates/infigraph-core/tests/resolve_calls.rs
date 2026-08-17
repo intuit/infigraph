@@ -580,6 +580,197 @@ fn test_resolve_class_method_calling_imported_function_no_duplicate_edge() {
     );
 }
 
+#[test]
+fn test_local_type_receiver_does_not_add_second_cross_file_edge() {
+    // Regression: narrowing the local-symbol short-circuit to `is_self_receiver`
+    // meant a receiver naming a class declared in the *same* file fell through
+    // to Strategy 2. That strategy's `cross_file` filter deliberately excludes
+    // same-file candidates, so the only survivors were same-named methods in
+    // OTHER files -- adding a second, wrong CALLS edge beside the correct
+    // same-file one that the bulk write already created. Any common method name
+    // (`run`, `get`, `close`, `filter`) was affected, corrupting trace_callers
+    // and transitive_impact.
+    let extractions = vec![
+        FileExtraction {
+            file: "app.rs".to_string(),
+            language: "rust".to_string(),
+            content_hash: "a".to_string(),
+            symbols: vec![
+                sym(
+                    "app.rs::Helper",
+                    "Helper",
+                    SymbolKind::Struct,
+                    "app.rs",
+                    1,
+                    8,
+                ),
+                sym(
+                    "app.rs::Helper::run",
+                    "run",
+                    SymbolKind::Method,
+                    "app.rs",
+                    2,
+                    4,
+                ),
+                sym(
+                    "app.rs::main",
+                    "main",
+                    SymbolKind::Function,
+                    "app.rs",
+                    10,
+                    14,
+                ),
+            ],
+            // `Helper.run()` from main -- receiver is a locally-declared type.
+            relations: vec![call_with_receiver("app.rs::main", "app.rs::run", "Helper")],
+            statements: vec![],
+        },
+        // A decoy: same method name on an unrelated class in another file. This
+        // is what Strategy 2 used to latch onto.
+        FileExtraction {
+            file: "other.rs".to_string(),
+            language: "rust".to_string(),
+            content_hash: "b".to_string(),
+            symbols: vec![
+                sym(
+                    "other.rs::Unrelated",
+                    "Unrelated",
+                    SymbolKind::Struct,
+                    "other.rs",
+                    1,
+                    6,
+                ),
+                sym(
+                    "other.rs::Unrelated::run",
+                    "run",
+                    SymbolKind::Method,
+                    "other.rs",
+                    2,
+                    4,
+                ),
+            ],
+            relations: vec![],
+            statements: vec![],
+        },
+    ];
+
+    let env = TestEnv::new(&extractions);
+    let stats = resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+
+    let conn = env.store.connection().unwrap();
+    let q = infigraph_core::graph::GraphQuery::new(&conn);
+    let callees = q.callees_of("app.rs::main").unwrap();
+
+    // The core invariant: the local-type receiver must never be resolved to
+    // another file's same-named method. Before the fix, Strategy 2 supplied
+    // exactly that edge, because its cross_file filter had already discarded
+    // the correct same-file candidate.
+    assert!(
+        !callees.iter().any(|c| c.contains("other.rs")),
+        "must not resolve a local-type receiver to another file's same-named method, got: {:?}",
+        callees
+    );
+    // `source_id` here is already correctly qualified, so the same-class path
+    // is a plain short-circuit: the edge is the bulk writer's job (see
+    // test_resolve_class_method_calling_imported_function_no_duplicate_edge for
+    // the unqualified-source_id fixup path). resolve must therefore add no
+    // pairs at all rather than inventing a cross-file one.
+    assert_eq!(
+        stats.resolved, 0,
+        "local-type receiver should short-circuit, not resolve to a new target"
+    );
+    assert!(
+        callees.is_empty(),
+        "expected no resolver-added edges for a locally-resolvable receiver, got: {:?}",
+        callees
+    );
+}
+
+#[test]
+fn test_opaque_variable_receiver_still_falls_through_to_cross_file() {
+    // The complement of the test above: a receiver that is NOT a local type
+    // (an opaque variable such as `chain` in `chain.filter(x)`) must still fall
+    // through to the receiver-aware strategies. This is the case the
+    // is_self_receiver narrowing was originally introduced for -- an override
+    // calling the delegate's same-named method must not self-loop.
+    let extractions = vec![
+        FileExtraction {
+            file: "filter.rs".to_string(),
+            language: "rust".to_string(),
+            content_hash: "a".to_string(),
+            symbols: vec![
+                sym(
+                    "filter.rs::MyFilter",
+                    "MyFilter",
+                    SymbolKind::Struct,
+                    "filter.rs",
+                    1,
+                    8,
+                ),
+                sym(
+                    "filter.rs::MyFilter::filter",
+                    "filter",
+                    SymbolKind::Method,
+                    "filter.rs",
+                    2,
+                    6,
+                ),
+            ],
+            // `chain.filter(x)` inside the `filter` override. `chain` is not a
+            // locally-declared type, so this must NOT short-circuit to self.
+            relations: vec![call_with_receiver(
+                "filter.rs::MyFilter::filter",
+                "filter.rs::filter",
+                "chain",
+            )],
+            statements: vec![],
+        },
+        FileExtraction {
+            file: "chain.rs".to_string(),
+            language: "rust".to_string(),
+            content_hash: "b".to_string(),
+            symbols: vec![
+                sym(
+                    "chain.rs::ChainImpl",
+                    "ChainImpl",
+                    SymbolKind::Struct,
+                    "chain.rs",
+                    1,
+                    6,
+                ),
+                sym(
+                    "chain.rs::ChainImpl::filter",
+                    "filter",
+                    SymbolKind::Method,
+                    "chain.rs",
+                    2,
+                    4,
+                ),
+            ],
+            relations: vec![],
+            statements: vec![],
+        },
+    ];
+
+    let env = TestEnv::new(&extractions);
+    resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+
+    let conn = env.store.connection().unwrap();
+    let q = infigraph_core::graph::GraphQuery::new(&conn);
+    let callees = q.callees_of("filter.rs::MyFilter::filter").unwrap();
+
+    assert!(
+        callees.iter().any(|c| c.contains("chain.rs")),
+        "opaque receiver should resolve across files to ChainImpl::filter, got: {:?}",
+        callees
+    );
+    assert!(
+        !callees.iter().any(|c| c == "filter.rs::MyFilter::filter"),
+        "must not self-loop the override onto itself, got: {:?}",
+        callees
+    );
+}
+
 // ---------- AIF3X-331 #15: real extractor, relative-import + name-collision repro ----------
 //
 // The eval report claimed do_input_risk_screening was missing 2 of 4 real

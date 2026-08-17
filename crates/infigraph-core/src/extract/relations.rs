@@ -596,17 +596,25 @@ fn declarator_name(node: Node, source: &[u8]) -> Option<String> {
 /// keys — same failure mode as an unresolved raw variable name, just one
 /// layer further in.
 fn strip_type_qualifiers(raw: String) -> String {
+    // Drop `const`/`volatile` as whole tokens, never as substrings. A plain
+    // `replace("const", "")` corrupts any type whose name merely *contains*
+    // those letters — `Reconstructor` -> `Reructor`, `constants_t` -> `ants_t`,
+    // `IconstManager` -> `IManager`, `volatileStore` -> `Store`. The mangled
+    // name then never matches class_method_map's keys, so the call silently
+    // degrades to an ExternalRef under a garbage class name (and can even be
+    // cross-repo matched under it by multi::namespace_link).
+    //
+    // Tokens are split on whitespace and on `*`/`&` so that unspaced forms
+    // like `const Foo*` and `Foo const&` both reduce correctly.
     let cleaned = raw
-        .replace("const", "")
-        .replace("volatile", "")
-        .trim_matches(|c: char| c == '*' || c == '&' || c.is_whitespace())
-        .to_string();
-    cleaned
-        .rsplit("::")
-        .next()
-        .unwrap_or(&cleaned)
-        .trim()
-        .to_string()
+        .split(|c: char| c.is_whitespace() || c == '*' || c == '&')
+        .filter(|tok| !tok.is_empty() && *tok != "const" && *tok != "volatile")
+        .collect::<Vec<_>>()
+        .join(" ");
+    let base = cleaned.rsplit("::").next().unwrap_or(&cleaned).trim();
+    // A leading qualifier keyword may still precede the type when the source
+    // wrote e.g. `struct Foo` or `class Foo`; keep the final token.
+    base.rsplit(' ').next().unwrap_or(base).to_string()
 }
 
 /// Resolve a captured `@inherit.parent`/`@inherit.child` node down to its base identifier
@@ -645,4 +653,50 @@ fn resolve_inherit_text(node: Node, source: &[u8], decompose_query: Option<&Quer
 
 fn node_text(node: Node, source: &[u8]) -> String {
     node.utf8_text(source).unwrap_or("").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_type_qualifiers;
+
+    fn strip(s: &str) -> String {
+        strip_type_qualifiers(s.to_string())
+    }
+
+    #[test]
+    fn strips_qualifiers_as_whole_tokens_only() {
+        // Regression: an unanchored substring replace mangled any type whose
+        // name merely contained "const"/"volatile", so the receiver resolved to
+        // a garbage class name that never matched class_method_map.
+        assert_eq!(strip("Reconstructor"), "Reconstructor");
+        assert_eq!(strip("constants_t"), "constants_t");
+        assert_eq!(strip("IconstManager"), "IconstManager");
+        assert_eq!(strip("volatileStore"), "volatileStore");
+        assert_eq!(strip("ConstantsRegistry"), "ConstantsRegistry");
+    }
+
+    #[test]
+    fn strips_real_qualifiers_and_namespace_prefix() {
+        assert_eq!(strip("const tke::MappingMgr&"), "MappingMgr");
+        assert_eq!(strip("volatile Foo*"), "Foo");
+        assert_eq!(strip("const volatile ns::Bar&"), "Bar");
+        assert_eq!(strip("Foo const&"), "Foo");
+        assert_eq!(strip("const Foo*"), "Foo");
+        assert_eq!(strip("Foo"), "Foo");
+    }
+
+    #[test]
+    fn handles_mangling_prone_names_with_real_qualifiers() {
+        // The two behaviors must compose: strip the qualifier token, keep the
+        // name intact.
+        assert_eq!(strip("const Reconstructor&"), "Reconstructor");
+        assert_eq!(strip("const ns::constants_t*"), "constants_t");
+        assert_eq!(strip("volatile volatileStore&"), "volatileStore");
+    }
+
+    #[test]
+    fn keeps_final_token_for_elaborated_type_specifiers() {
+        assert_eq!(strip("struct Foo"), "Foo");
+        assert_eq!(strip("const struct Foo*"), "Foo");
+    }
 }
