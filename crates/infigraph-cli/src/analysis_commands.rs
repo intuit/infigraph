@@ -435,87 +435,50 @@ pub(crate) fn cmd_clones(root: &Path, threshold: f64, limit: usize) -> Result<()
 
     let backend = prism.backend().context("graph not initialized")?;
 
-    let threshold_f32 = threshold as f32;
-    let kinds: Vec<&str> = vec!["Function", "Method"];
-    let syms = backend.symbols_with_docstring(Some(&kinds))?;
+    let kinds = ["Function", "Method"];
+    let embedder = infigraph_core::embed::best_embedder();
+    let report =
+        infigraph_core::clones::find_clones(backend, root, &kinds, threshold as f32, &*embedder)?;
 
-    if syms.len() < 2 {
-        println!("Not enough symbols to compare. Run 'infigraph index' first.");
+    if report.checked < 2 {
+        if report.skipped > 0 {
+            println!(
+                "Not enough symbols to compare: source for {} symbols could not be read from {}.",
+                report.skipped,
+                root.display()
+            );
+        } else {
+            println!("Not enough symbols to compare. Run 'infigraph index' first.");
+        }
         return Ok(());
     }
 
-    let embedder = infigraph_core::embed::best_embedder();
-    let emb_path = root.join(".infigraph").join("embeddings.bin");
-
-    let cached: std::collections::HashMap<String, Vec<f32>> = if emb_path.exists() {
-        infigraph_core::embed::load_embeddings_cached(&emb_path)?
-            .into_iter()
-            .collect()
-    } else {
-        std::collections::HashMap::new()
-    };
-
-    let symbol_vecs: Vec<(String, String, String, Vec<f32>)> = syms
-        .iter()
-        .map(|s| {
-            let text = if !s.docstring.is_empty() {
-                format!("{} {}: {}", s.kind, s.name, s.docstring)
-            } else {
-                format!("{} {}", s.kind, s.name)
-            };
-            let emb = cached
-                .get(&s.id)
-                .cloned()
-                .unwrap_or_else(|| embedder.embed(&text).unwrap_or_default());
-            (s.id.clone(), s.name.clone(), s.file.clone(), emb)
-        })
-        .filter(|(_, _, _, emb)| !emb.is_empty())
-        .collect();
-
-    let n = symbol_vecs.len();
-    let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
-
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if symbol_vecs[i].2 == symbol_vecs[j].2 {
-                continue;
-            }
-            let sim =
-                infigraph_core::embed::cosine_similarity(&symbol_vecs[i].3, &symbol_vecs[j].3);
-            if sim >= threshold_f32 {
-                pairs.push((sim, i, j));
-            }
-        }
-    }
-
-    pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut pairs = report.pairs;
     pairs.truncate(limit);
 
     if pairs.is_empty() {
         println!(
             "No clones found above threshold {:.2} across {} symbols.",
-            threshold, n
+            threshold, report.checked
         );
         return Ok(());
     }
 
-    for (score, i, j) in &pairs {
-        let _ = backend.upsert_similar_edge(&symbol_vecs[*i].0, &symbol_vecs[*j].0, *score);
+    for p in &pairs {
+        let _ = backend.upsert_similar_edge(&p.a.id, &p.b.id, p.score);
     }
 
     println!(
         "Clone detection: {} pairs found (threshold={:.2}, symbols={})\n",
         pairs.len(),
         threshold,
-        n
+        report.checked
     );
 
-    for (score, i, j) in &pairs {
-        let (id_a, name_a, file_a, _) = &symbol_vecs[*i];
-        let (id_b, name_b, file_b, _) = &symbol_vecs[*j];
+    for p in &pairs {
         println!(
             "  {:.3}  {} ({}) <-> {} ({})\n         {} vs {}",
-            score, name_a, id_a, name_b, id_b, file_a, file_b
+            p.score, p.a.name, p.a.id, p.b.name, p.b.id, p.a.file, p.b.file
         );
     }
 

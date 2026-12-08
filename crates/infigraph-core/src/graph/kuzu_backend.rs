@@ -381,11 +381,11 @@ impl GraphBackend for KuzuBackend {
                 .map(|k| format!("s.kind = '{}'", escape(k)))
                 .collect();
             format!(
-                "MATCH (s:Symbol) WHERE ({}) RETURN s.id, s.name, s.kind, s.file, s.docstring",
+                "MATCH (s:Symbol) WHERE ({}) RETURN s.id, s.name, s.kind, s.file, s.docstring, s.start_line, s.end_line",
                 cond.join(" OR ")
             )
         } else {
-            "MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring".to_string()
+            "MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring, s.start_line, s.end_line".to_string()
         };
         let rows = q.raw_query(&cypher)?;
         Ok(rows
@@ -397,6 +397,8 @@ impl GraphBackend for KuzuBackend {
                     kind: r.get(2)?.clone(),
                     file: r.get(3)?.clone(),
                     docstring: r.get(4).cloned().unwrap_or_default(),
+                    start_line: r.get(5).and_then(|v| v.parse().ok()).unwrap_or(0),
+                    end_line: r.get(6).and_then(|v| v.parse().ok()).unwrap_or(0),
                 })
             })
             .collect())
