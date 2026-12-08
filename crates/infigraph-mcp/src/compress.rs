@@ -776,7 +776,7 @@ fn compress_session_markdown_fields(raw: &str, level: CompressionLevel) -> Strin
                 continue;
             }
             if line.len() > 200 {
-                out.push_str(&line[..200]);
+                out.push_str(&line[..line.floor_char_boundary(200)]);
                 out.push_str("…\n");
             } else {
                 out.push_str(line);
@@ -1764,6 +1764,14 @@ mod kompress {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn files_touched_line_is_cut_at_char_boundary() {
+        // "**Files Touched:** " is 19 bytes, so byte 200 falls inside a 2-byte char.
+        let raw = format!("**Files Touched:** {}", "é".repeat(150));
+        let out = compress_session_markdown_fields(&raw, CompressionLevel::Summary);
+        assert_eq!(out, format!("**Files Touched:** {}…\n", "é".repeat(90)));
+    }
 
     #[test]
     fn test_bypass_small_output() {

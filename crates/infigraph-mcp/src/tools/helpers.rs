@@ -222,7 +222,7 @@ pub fn log_activity(tool_name: &str, args: &Value) {
                 continue;
             }
             if let Some(s) = v.as_str() {
-                let truncated = if s.len() > 120 { &s[..120] } else { s };
+                let truncated = &s[..s.floor_char_boundary(120)];
                 key_args.insert(k.clone(), json!(truncated));
             }
         }
