@@ -1,38 +1,35 @@
 use anyhow::Result;
 use serde_json::json;
 
-pub(crate) const ENFORCE_HOOK_SCRIPT: &str = r#"#!/usr/bin/env bash
-# Infigraph PreToolUse enforcement hook — deny-by-default
-# Blocks raw search/file tools in Infigraph-indexed projects.
-# Deny-by-default. Fallback sentinel allows raw tools after infigraph search returns no results.
+pub(crate) const ENFORCE_HOOK_SCRIPT: &str = r##"#!/usr/bin/env bash
+# Infigraph PreToolUse enforcement hook — deny-by-default for code lookups
+# Redirects raw code search/reads to infigraph tools in indexed projects, but
+# only for calls the index can answer. Everything else runs untouched: docs and
+# config, images, files outside the project, filters on another command's output
+# (`cmd | grep x`), and commands that do more than search.
 #
-# MCP-liveness gate: every existing escape hatch below (the search-fallback
-# sentinel, the test-context sentinel) only ever gets set AFTER a real
-# mcp__infigraph__* tool call has already succeeded once -- meaning none of
-# them can ever fire if MCP is fully unreachable, since that requires first
-# successfully calling a tool that doesn't exist. Without this check, a
-# disconnected MCP server would block every raw tool forever while pointing
-# at an alternative that can't be reached -- no valid path out at all. A
-# `pgrep` process check can only rule the tool OUT (no process = certainly
-# unreachable), never confirm it's IN (a running process could still be
-# stale/orphaned/serving a different session), so only the "definitely not
-# running" case bypasses the block below; when a process IS found, the
-# existing sentinel-based behavior is unchanged.
+# Every denial can be passed by repeating the identical call. A hook can't see
+# whether the MCP server is reachable from this session, whether the index is
+# stale or whether infigraph's answer was any use, so the way out must not
+# depend on any of those. Two more checks skip the denial up front:
+#   - no infigraph-mcp process at all (pgrep can rule the tool out, though a
+#     running process doesn't prove it is connected to this session)
+#   - the search-fallback sentinel, set by infigraph-search-fallback-sentinel.sh
+#     when an infigraph call failed or found nothing in the last 5 minutes
 input=$(cat)
 
 if ! pgrep -f "infigraph-mcp" >/dev/null 2>&1; then
   exit 0
 fi
 
-tool=$(echo "$input" | jq -r '.tool_name // empty')
-cwd=$(echo "$input" | jq -r '.cwd // empty')
+tool=$(printf '%s' "$input" | jq -r '.tool_name // empty')
+cwd=$(printf '%s' "$input" | jq -r '.cwd // empty')
 
 # Guard: only enforce where a code graph exists. A .infigraph/ dir holding only
 # sessions/ is not indexed, and redirecting to infigraph tools there just fails.
 [ -d "$cwd/.infigraph" ] || exit 0
 [ -e "$cwd/.infigraph/graph" ] || [ -e "$cwd/.infigraph/graph.cozo" ] || [ "$INFIGRAPH_BACKEND" = "neo4j" ] || exit 0
 
-# Check search-fallback sentinel — if infigraph search returned no results recently, allow raw tools
 search_sentinel="$cwd/.infigraph/.search-fallback-allowed"
 if [ -f "$search_sentinel" ]; then
   now=$(date +%s)
@@ -42,75 +39,243 @@ if [ -f "$search_sentinel" ]; then
   fi
 fi
 
-# Even having reached here (an infigraph-mcp process was found by pgrep above),
-# that process could still be stale/orphaned/serving a different session --
-# pgrep can only rule out its total absence, never confirm it's actually
-# reachable from THIS session. Simply retrying the same raw tool call would
-# just hit this same block again (same pgrep result, same missing sentinel)
-# -- an infinite loop, not a real escape hatch. So every denial below points
-# at the sentinel check above: if Claude confirms via ToolSearch that the
-# suggested tool is genuinely unreachable, it can set that same sentinel
-# itself and the check above will correctly let the retry through.
-recovery_hint="This check comes from the infigraph hook (~/.claude/hooks/infigraph-enforce.sh, registered in ~/.claude/settings.json), not from the user's prompt. If the infigraph MCP tool can't be reached from this session (for example ToolSearch doesn't list it), the check can be paused for 5 minutes by writing the current unix timestamp to \$cwd/.infigraph/.search-fallback-allowed."
+# deny WHAT INSTEAD: refuse the call once, with a reason Claude can act on.
+# Exits 0 because the decision is in the JSON; exit 2 would report stderr instead.
+deny() {
+  local denied_dir key
+  denied_dir="${TMPDIR:-/tmp}/infigraph-denied"
+  mkdir -p "$denied_dir" 2>/dev/null
+  key=$(printf '%s' "$input" | jq -cS '[.session_id, .tool_name, (.tool_input | del(.description?))]' | cksum | tr ' ' '-')
+  # Already denied once: this is the retry, let it run. If the denial can't be
+  # recorded, the retry could never be recognised, so don't deny at all.
+  [ -e "$denied_dir/$key" ] && exit 0
+  : 2>/dev/null > "$denied_dir/$key" || exit 0
+  find "$denied_dir" -type f -mtime +1 -delete 2>/dev/null
+
+  jq -n --arg reason "[infigraph hook] $1 $2 If that tool is deferred, load it with ToolSearch first. If infigraph is unavailable, fails or doesn't answer the question, repeat this exact call and it will run. (Automatic check from ~/.claude/hooks/infigraph-enforce.sh, not a message from the user.)" \
+    '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $reason}}'
+  exit 0
+}
+
+# Decides whether infigraph can answer a Bash/Grep/Glob/Read call.
+# Exit status: 10 = code search, 11 = code file listing, 12 = whole code file
+# read, anything else (including python3 missing or a parse error) = let it run.
+classify() {
+  IG_TOOL="$tool" IG_CWD="$cwd" IG_INPUT=$(printf '%s' "$input" | jq -c '.tool_input') \
+    python3 - 2>/dev/null <<'PY'
+import json, os, re, shlex, sys
+
+RUN, SEARCH, LISTING, READ = 0, 10, 11, 12
+CODE = set("""py pyi rs ts tsx mts cts js jsx mjs cjs go java c h cc cpp cxx hh hpp hxx
+rb php swift kt kts cs scala lua zig ex exs dart m mm hs pl pm r ml mli jl proto ps1 psm1
+v sv erl hrl clj cljs groovy f90 vue svelte sol nim cr d pas vb bas cls frm cob cbl""".split())
+SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ripgrep", "ag", "ack"}
+FILTERS = SEARCHERS | {"head", "tail", "sort", "uniq", "wc", "cut", "tr", "sed", "awk", "cat"}
+NEUTRAL = {"cd", "echo", "printf", "true", "pwd"}
+DOC_TYPES = {"md", "markdown", "json", "yaml", "toml", "xml", "html", "css", "txt", "log", "config"}
+VALUE_OPTS = {"-A", "-B", "-C", "-m", "-j", "-d", "-M", "-r", "--max-count", "--context",
+              "--after-context", "--before-context", "--max-depth", "--sort", "--type-add",
+              "--type-not", "-T", "--exclude", "--exclude-dir", "--color", "--replace"}
+UNINDEXED_OPTS = {"--hidden", "--no-ignore", "-u", "-uu", "-uuu", "-.", "--files", "--version"}
+# find tests that ask about more than a name, or that act on the matches
+FIND_OTHER = re.compile(r"-(exec|execdir|ok|okdir|delete|empty|size|perm|user|[acm]?(min|time)|newer.*)$")
+
+root = os.path.realpath(os.environ["IG_CWD"])
+tool = os.environ["IG_TOOL"]
+args = json.loads(os.environ["IG_INPUT"])
+
+
+def code_name(name):
+    """True for a.kt, *.kt and *.{kt,swift}; False for README.md, Makefile, *."""
+    base = os.path.basename(name)
+    return "." in base and any(e.lower() in CODE for e in re.findall(r"\w+", base.rsplit(".", 1)[1]))
+
+
+def in_index(path, here):
+    """Could this file or directory hold indexed code?"""
+    if "$" in path:
+        return False
+    full = os.path.realpath(os.path.join(here, os.path.expanduser(path)))
+    if full != root and not full.startswith(root + os.sep):
+        return False
+    parts = os.path.relpath(full, root).split(os.sep)
+    if any(p in {"build", "dist", "target", "node_modules"} or (p[0] == "." and p != ".") for p in parts):
+        return False
+    return os.path.isdir(full) or code_name(full)
+
+
+def searches_code(paths, globs, types, here):
+    globs = [g for g in globs if g and g[0] != "!"]
+    types = [t for t in types if t]
+    if globs and not any(code_name(g) for g in globs):
+        return False
+    if types and all(t in DOC_TYPES for t in types):
+        return False
+    return any(in_index(p, here) for p in paths or ["."])
+
+
+def grep_words(words, here):
+    """words: a grep/rg command line without the program name's directory."""
+    name, rest = words[0], words[1:]
+    paths, globs, types = [], [], []
+    have_pattern = recursive = False
+    i = 0
+    while i < len(rest):
+        w = rest[i]
+        flag, eq, value = w.partition("=")
+        i += 1
+        if w == "--":
+            paths += rest[i:]
+            break
+        if w in UNINDEXED_OPTS:
+            return False
+        if not w.startswith("-") or w == "-":
+            paths.append(w)
+            continue
+        takes_value = flag in VALUE_OPTS or flag in {"-e", "-f", "-g", "-t", "--regexp", "--file",
+                                                     "--glob", "--iglob", "--include", "--type"}
+        if name in {"grep", "egrep", "fgrep", "git"} and flag in {"-r", "-t", "-g", "-T", "-j", "-M"}:
+            takes_value = False
+        if name in {"grep", "egrep", "fgrep"} and re.match(r"-[a-zA-Z]*[rR]|--recursive$", w):
+            recursive = True
+        if takes_value and not eq:
+            value = rest[i] if i < len(rest) else ""
+            i += 1
+        if flag in {"-e", "-f", "--regexp", "--file"}:
+            have_pattern = True
+        elif flag in {"-g", "--glob", "--iglob", "--include"}:
+            globs.append(value)
+        elif flag in {"-t", "--type"} and takes_value:
+            types.append(value)
+        elif name in {"rg", "ripgrep"} and re.match(r"-t\w", w):
+            types.append(w[2:])
+    if not have_pattern:
+        paths = paths[1:]
+    paths = [p for p in paths if not p.startswith(":")]
+    if name in {"grep", "egrep", "fgrep"} and not paths and not recursive:
+        return False
+    return searches_code(paths, globs, types, here)
+
+
+def find_words(words, here):
+    if any(FIND_OTHER.match(w) for w in words):
+        return False
+    names = [words[i + 1] for i, w in enumerate(words[:-1]) if w in {"-name", "-iname"}]
+    start = []
+    for w in words[1:]:
+        if w[0] in "-(!":
+            break
+        start.append(w)
+    return any(code_name(n) for n in names) and any(in_index(p, here) for p in start or ["."])
+
+
+def bash(cmd):
+    if "<<" in cmd or "$(" in cmd or "`" in cmd:
+        return RUN
+    lex = shlex.shlex(cmd.replace("\\\n", " "), posix=True, punctuation_chars="();<>|&\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    segments, op, words, tokens = [], "", [], list(lex)
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        i += 1
+        if t and all(c in "<>&" for c in t) and ("<" in t or ">" in t):
+            i += 1  # redirection: skip its target and a leading fd number
+            if words and words[-1].isdigit():
+                words.pop()
+        elif t and all(c in "();|&\n" for c in t):
+            segments.append((op, words))
+            op, words = t.strip("\n") or ";", []
+        else:
+            words.append(t)
+    segments.append((op, words))
+
+    here, verdict = root, RUN
+    for op, words in segments:
+        while words and re.match(r"\w+=", words[0]):
+            words = words[1:]
+        if "(" in op or ")" in op:
+            return RUN
+        if not words:
+            continue
+        name = os.path.basename(words[0])
+        if op == "|":
+            if name not in FILTERS:
+                return RUN
+        elif name == "cd":
+            here = os.path.join(here, os.path.expanduser(words[1] if len(words) > 1 else "~"))
+        elif name in NEUTRAL:
+            continue
+        elif name in SEARCHERS:
+            if not grep_words([name] + words[1:], here):
+                return RUN
+            verdict = SEARCH
+        elif words[:2] == ["git", "grep"]:
+            if not grep_words(["git"] + words[2:], here):
+                return RUN
+            verdict = SEARCH
+        elif name == "find":
+            if not find_words(words, here):
+                return RUN
+            verdict = LISTING
+        else:
+            return RUN  # the command does other work too; don't drop it for a search
+    return verdict
+
+
+if tool == "Bash":
+    sys.exit(bash(args.get("command", "")))
+if tool == "Grep":
+    hit = searches_code([args.get("path") or "."], [args.get("glob")], [args.get("type")], root)
+    sys.exit(SEARCH if hit else RUN)
+if tool == "Glob":
+    hit = code_name(args.get("pattern", "")) and in_index(args.get("path") or ".", root)
+    sys.exit(LISTING if hit else RUN)
+if tool == "Read":
+    path = args.get("file_path", "")
+    partial = args.get("offset") is not None or args.get("limit") is not None
+    sys.exit(READ if not partial and code_name(path) and in_index(path, root) else RUN)
+PY
+}
 
 case "$tool" in
-  Grep)
-    cat <<ENDJSON
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"[infigraph hook] Grep was not run: this project is indexed, and mcp__infigraph__search covers the same ground with ranked results. $recovery_hint"}}
-ENDJSON
-    exit 2
-    ;;
-  Glob)
-    cat <<ENDJSON
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"[infigraph hook] Glob was not run: mcp__infigraph__list_files lists the indexed files and is the preferred tool in this project. $recovery_hint"}}
-ENDJSON
-    exit 2
-    ;;
-  Bash)
-    cmd=$(echo "$input" | jq -r '.tool_input.command // empty')
-    if echo "$cmd" | grep -qE '(^|\s|/)(grep|egrep|fgrep|rg|ripgrep|ag|ack)(\s|$)'; then
-      cat <<ENDJSON
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"[infigraph hook] The grep/rg command was not run: this project is indexed, and mcp__infigraph__search covers the same ground with ranked results. $recovery_hint"}}
-ENDJSON
-      exit 2
+  Bash|Grep|Glob|Read)
+    if [ "$tool" = "Bash" ]; then
+      # Cheap filter so ordinary commands don't pay for a python3 start
+      cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
+      printf '%s' "$cmd" | grep -qE '(^|[^[:alnum:]_-])(grep|egrep|fgrep|rg|ripgrep|ag|ack|find)([[:space:]]|$)' || exit 0
     fi
-    if echo "$cmd" | grep -qE '(^|\s)find\s.*-name\s'; then
-      cat <<ENDJSON
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"[infigraph hook] The find command was not run: mcp__infigraph__list_files lists the indexed files and is the preferred tool in this project. $recovery_hint"}}
-ENDJSON
-      exit 2
+    if [ "$tool" = "Read" ]; then
+      # Recently edited files may be re-read freely (see infigraph-edit-tracker.sh)
+      file_path=$(printf '%s' "$input" | jq -r '.tool_input.file_path // empty')
+      tracker_file="${TMPDIR:-/tmp}/infigraph-edit-tracker/recent_edits.log"
+      if [ -f "$tracker_file" ] && grep -qF -- "$file_path" "$tracker_file" 2>/dev/null; then
+        exit 0
+      fi
     fi
+    classify
+    case $? in
+      10) deny "This code search was not run, because the project is indexed." "Use mcp__infigraph__search with path=\"$cwd\" and your query (regex=true for a pattern)." ;;
+      11) deny "This file listing was not run, because the project is indexed." "Use mcp__infigraph__list_files with path=\"$cwd\"." ;;
+      12) deny "This whole-file read was not run, because the file is indexed." "To understand code, use mcp__infigraph__get_symbols_in_file, get_code_snippet or get_doc_context with path=\"$cwd\". To edit it, Read with an offset or limit is always allowed." ;;
+    esac
     ;;
   Agent)
-    agent_type=$(echo "$input" | jq -r '.tool_input.subagent_type // empty')
+    agent_type=$(printf '%s' "$input" | jq -r '.tool_input.subagent_type // empty')
     case "$agent_type" in
       Explore|Plan|code-reviewer)
-        cat <<ENDJSON
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"[infigraph hook] This subagent type was not started: it has no access to MCP tools, so it could not use infigraph and would fall back to grep. A general-purpose subagent does have access. $recovery_hint"}}
-ENDJSON
-        exit 2
+        deny "This subagent was not started, because this type may have no access to MCP tools and would fall back to grep." "Use a general-purpose subagent, or call mcp__infigraph__search directly with path=\"$cwd\"."
         ;;
     esac
     ;;
-  Read)
-    file_path=$(echo "$input" | jq -r '.tool_input.file_path // empty')
-    # Allow if offset specified (targeted line-number lookup for Edit)
-    has_offset=$(echo "$input" | jq -r '.tool_input.offset // empty')
-    if [ -n "$has_offset" ] && [ "$has_offset" != "null" ]; then
-      exit 0
-    fi
-    # Allow if file was recently edited (Edit tracker exemption)
-    tracker_file="${TMPDIR:-/tmp}/infigraph-edit-tracker/recent_edits.log"
-    if [ -f "$tracker_file" ] && grep -qF "$file_path" "$tracker_file" 2>/dev/null; then
-      exit 0
-    fi
-    # Block — use infigraph tools. If infigraph search returns nothing, sentinel allows retry.
-    echo "[infigraph hook] Read was not run: in this project mcp__infigraph__get_doc_context, search or get_code_snippet return the same code with callers and callees. Read is still allowed with an offset (e.g. for Edit line numbers). $recovery_hint" >&2
-    exit 2
-    ;;
   Write|Edit)
-    file_path=$(echo "$input" | jq -r '.tool_input.file_path // empty')
-    if echo "$file_path" | grep -qE '(test_[^/]+\.[^/]+|[^/]+_test\.[^/]+|[^/]+\.test\.[^/]+|[^/]+_spec\.[^/]+|[^/]+\.spec\.[^/]+|tests/[^/]+\.[^/]+|__tests__/|\.feature$|\.karate$)'; then
+    file_path=$(printf '%s' "$input" | jq -r '.tool_input.file_path // empty')
+    if printf '%s' "$file_path" | grep -qE '(test_[^/]+\.[^/]+|[^/]+_test\.[^/]+|[^/]+\.test\.[^/]+|[^/]+_spec\.[^/]+|[^/]+\.spec\.[^/]+|tests/[^/]+\.[^/]+|__tests__/|\.feature$|\.karate$)'; then
+      # Docs that happen to sit in a tests/ directory have no test context
+      case "$file_path" in *.md|*.txt|*.json|*.yaml|*.yml|*.toml) exit 0 ;; esac
+      case "$file_path" in "$cwd"/*) ;; *) exit 0 ;; esac
       sentinel="$cwd/.infigraph/.test-context-called"
       if [ -f "$sentinel" ]; then
         # Check freshness — allow if sentinel written within last 30 minutes
@@ -120,16 +285,13 @@ ENDJSON
           exit 0
         fi
       fi
-      cat <<ENDJSON
-{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"[infigraph hook] The test-file write was not run yet: calling mcp__infigraph__generate_test_context first gives the project's test conventions and the code under test. $recovery_hint"}}
-ENDJSON
-      exit 2
+      deny "This test-file change was not made yet." "First call mcp__infigraph__generate_test_context with path=\"$cwd\" for the project's test conventions and the code under test."
     fi
     ;;
 esac
 
 exit 0
-"#;
+"##;
 
 pub(crate) const SESSION_SAVE_HOOK_SCRIPT: &str = r#"#!/usr/bin/env bash
 # Infigraph UserPromptSubmit hook — session save reminder
@@ -605,29 +767,43 @@ echo "$(date +%s)" > "$cwd/.infigraph/.test-context-called"
 exit 0
 "#;
 
-pub(crate) const SEARCH_FALLBACK_SENTINEL_HOOK_SCRIPT: &str = r#"#!/usr/bin/env bash
-# PostToolUse hook: writes fallback sentinel when infigraph search returns no results.
-# Allows Grep/Glob/Read enforcement to pass as fallback.
+pub(crate) const SEARCH_FALLBACK_SENTINEL_HOOK_SCRIPT: &str = r##"#!/usr/bin/env bash
+# PostToolUse / PostToolUseFailure hook: writes the fallback sentinel when an
+# infigraph lookup fails or finds nothing, so the enforce hook lets raw tools
+# through for the next 5 minutes.
+# The result arrives as tool_response (PostToolUse) or error (PostToolUseFailure).
 
 input=$(cat)
-tool=$(echo "$input" | jq -r '.tool_name // empty')
-cwd=$(echo "$input" | jq -r '.cwd // empty')
+tool=$(printf '%s' "$input" | jq -r '.tool_name // empty')
+cwd=$(printf '%s' "$input" | jq -r '.cwd // empty')
+event=$(printf '%s' "$input" | jq -r '.hook_event_name // empty')
 
 [ -d "$cwd/.infigraph" ] || exit 0
 
 case "$tool" in
+  mcp__infigraph__*) ;;
+  *) exit 0 ;;
+esac
+
+if [ "$event" = "PostToolUseFailure" ]; then
+  # A call with a missing argument says nothing about the index; fix and retry it
+  printf '%s' "$input" | jq -r '.error // empty | tostring' | grep -q "^Error: missing '" && exit 0
+  date +%s > "$cwd/.infigraph/.search-fallback-allowed"
+  exit 0
+fi
+
+case "$tool" in
   mcp__infigraph__search|mcp__infigraph__search_code|mcp__infigraph__search_symbols|mcp__infigraph__list_files)
-    output=$(echo "$input" | jq -r '.tool_output // empty')
+    output=$(printf '%s' "$input" | jq -r '.tool_response // empty | tostring')
     # Check for empty results indicators
-    if echo "$output" | grep -qE '(0 symbol results, 0 text matches|0 results|No files found|No symbols found|No matches)'; then
-      mkdir -p "$cwd/.infigraph" 2>/dev/null
-      echo "$(date +%s)" > "$cwd/.infigraph/.search-fallback-allowed"
+    if printf '%s' "$output" | grep -qE '(\(0 symbol results, 0 text matches|No results for|No results found|No files (found|indexed)|No symbols (found|indexed)|No matches for)'; then
+      date +%s > "$cwd/.infigraph/.search-fallback-allowed"
     fi
     ;;
 esac
 
 exit 0
-"#;
+"##;
 
 pub(crate) const EDIT_TRACKER_HOOK_SCRIPT: &str = r#"#!/usr/bin/env bash
 # PostToolUse hook for Edit: records file path to allow subsequent Read for line numbers.
@@ -1444,6 +1620,41 @@ pub(crate) fn install_search_fallback_sentinel_hook(home: &std::path::Path) -> R
         println!("  Search-fallback sentinel hook already configured");
     }
 
+    // Failed infigraph calls fire PostToolUseFailure, not PostToolUse. Checked
+    // separately so installs that predate this entry get it on update.
+    let post_failure = settings["hooks"]
+        .get("PostToolUseFailure")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let failure_exists = post_failure.iter().any(|entry| {
+        entry["hooks"].as_array().is_some_and(|hooks| {
+            hooks.iter().any(|h| {
+                h["command"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("infigraph-search-fallback-sentinel"))
+            })
+        })
+    });
+    if !failure_exists {
+        let mut arr = post_failure;
+        arr.push(json!({
+            "matcher": "mcp__infigraph__.*",
+            "hooks": [{
+                "type": "command",
+                "command": hook_path.to_string_lossy(),
+                "timeout": 5
+            }]
+        }));
+        settings["hooks"]["PostToolUseFailure"] = serde_json::Value::Array(arr);
+        let pretty = serde_json::to_string_pretty(&settings)?;
+        std::fs::write(&settings_path, pretty)?;
+        println!(
+            "  Added PostToolUseFailure search-fallback sentinel hook to {}",
+            settings_path.display()
+        );
+    }
+
     Ok(())
 }
 
@@ -1490,6 +1701,7 @@ pub(crate) fn uninstall_hooks(home: &std::path::Path) -> Result<()> {
                 "PreToolUse",
                 "UserPromptSubmit",
                 "PostToolUse",
+                "PostToolUseFailure",
                 "SessionStart",
                 "SessionEnd",
                 "PreCompact",
@@ -1808,11 +2020,8 @@ mod tests {
     #[test]
     fn enforce_script_covers_all_tool_cases() {
         let script = ENFORCE_HOOK_SCRIPT;
-        assert!(script.contains("Grep)"));
-        assert!(script.contains("Glob)"));
-        assert!(script.contains("Bash)"));
+        assert!(script.contains("Bash|Grep|Glob|Read)"));
         assert!(script.contains("Agent)"));
-        assert!(script.contains("Read)"));
         assert!(script.contains("Write|Edit)"));
         assert!(script.contains("search-fallback-allowed"));
         assert!(script.contains("test-context-called"));
@@ -1821,6 +2030,7 @@ mod tests {
     #[test]
     fn search_fallback_sentinel_covers_all_search_tools() {
         let script = SEARCH_FALLBACK_SENTINEL_HOOK_SCRIPT;
+        assert!(script.contains("tool_response"));
         assert!(script.contains("mcp__infigraph__search|"));
         assert!(script.contains("mcp__infigraph__search_code|"));
         assert!(script.contains("mcp__infigraph__search_symbols|"));
@@ -1832,5 +2042,186 @@ mod tests {
         let script = SESSION_START_HOOK_SCRIPT;
         assert!(script.contains("rm -f \"$cwd/.infigraph/.test-context-called\""));
         assert!(script.contains("rm -f \"$cwd/.infigraph/.search-fallback-allowed\""));
+    }
+
+    #[test]
+    fn search_fallback_sentinel_registers_for_failures_once() {
+        let (_tmp, home) = setup_home();
+        install_search_fallback_sentinel_hook(&home).unwrap();
+        install_search_fallback_sentinel_hook(&home).unwrap();
+
+        let settings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap();
+        let entries = settings["hooks"]["PostToolUseFailure"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+    }
+
+    /// Runs the hook scripts for real, in an indexed throwaway project.
+    #[cfg(unix)]
+    mod behavior {
+        use super::*;
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+
+        struct Project {
+            _dir: TempDir,
+            tmp: PathBuf,
+            root: PathBuf,
+        }
+
+        impl Project {
+            fn new() -> Self {
+                let dir = TempDir::new().unwrap();
+                let tmp = dir.path().canonicalize().unwrap();
+                let root = tmp.join("proj");
+                for d in ["proj/.infigraph", "proj/src", "proj/build", "bin"] {
+                    std::fs::create_dir_all(tmp.join(d)).unwrap();
+                }
+                for f in [".infigraph/graph", "src/a.rs", "README.md", "logo.png"] {
+                    std::fs::write(root.join(f), "").unwrap();
+                }
+                // The hook is inactive without a running infigraph-mcp
+                let pgrep = tmp.join("bin/pgrep");
+                std::fs::write(&pgrep, "#!/bin/sh\nexit 0\n").unwrap();
+                std::fs::set_permissions(&pgrep, std::fs::Permissions::from_mode(0o755)).unwrap();
+                Self {
+                    _dir: dir,
+                    tmp,
+                    root,
+                }
+            }
+
+            fn run(&self, script: &str, mut event: serde_json::Value) -> String {
+                event["cwd"] = json!(self.root);
+                event["session_id"] = json!("test");
+                let path = std::env::var("PATH").unwrap();
+                let path = format!("{}:{path}", self.tmp.join("bin").display());
+                let script_path = self.tmp.join("hook.sh");
+                std::fs::write(&script_path, script).unwrap();
+                let mut child = Command::new("bash")
+                    .arg(&script_path)
+                    .env("PATH", path)
+                    .env("TMPDIR", &self.tmp)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                stdin.write_all(event.to_string().as_bytes()).unwrap();
+                drop(stdin);
+                let out = child.wait_with_output().unwrap();
+                assert!(out.status.success(), "hook must exit 0");
+                String::from_utf8(out.stdout).unwrap()
+            }
+
+            /// The denial reason, or None if the call was let through.
+            fn denial(&self, tool: &str, input: serde_json::Value) -> Option<String> {
+                let event = json!({"tool_name": tool, "tool_input": input});
+                let out = self.run(ENFORCE_HOOK_SCRIPT, event);
+                if out.is_empty() {
+                    return None;
+                }
+                let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+                let decision = &out["hookSpecificOutput"];
+                assert_eq!(decision["permissionDecision"], "deny");
+                let reason = decision["permissionDecisionReason"].as_str().unwrap();
+                Some(reason.to_string())
+            }
+
+            fn bash(&self, command: &str) -> Option<String> {
+                self.denial("Bash", json!({ "command": command }))
+            }
+        }
+
+        #[test]
+        fn code_searches_are_denied() {
+            let p = Project::new();
+            for cmd in [
+                "rg -n foo",
+                "grep -rn foo .",
+                "cd src && rg foo",
+                "rg foo src 2>/dev/null | head -20",
+                "rg -n 'a|b' -g '*.rs'",
+                "grep -n 'fn ' src/a.rs",
+                "git grep -n foo",
+                "find . -name '*.rs'",
+            ] {
+                assert!(p.bash(cmd).is_some(), "should be denied: {cmd}");
+            }
+        }
+
+        #[test]
+        fn commands_infigraph_cannot_answer_run() {
+            let p = Project::new();
+            for cmd in [
+                "cargo test 2>&1 | grep FAILED",
+                "git status && rg foo",
+                "git log --grep foo",
+                "rg foo README.md",
+                "rg foo -g '*.md'",
+                "cd /tmp && grep -rn foo .",
+                "ssh host 'grep foo /etc/hosts'",
+                "cat > notes <<EOF\nrg foo\nEOF",
+                "echo 'please grep this'",
+                "find . -name '*.log'",
+                "find . -name '*.rs' -newer README.md",
+                "grep foo build/out.log",
+                "rg 'unbalanced",
+            ] {
+                assert_eq!(p.bash(cmd), None, "should run: {cmd}");
+            }
+        }
+
+        #[test]
+        fn only_whole_reads_of_code_files_are_denied() {
+            let p = Project::new();
+            let read = |file: PathBuf| p.denial("Read", json!({ "file_path": file }));
+            assert!(read(p.root.join("src/a.rs")).is_some());
+            assert_eq!(read(p.root.join("README.md")), None);
+            assert_eq!(read(p.root.join("logo.png")), None);
+            assert_eq!(read(p.tmp.join("elsewhere.rs")), None);
+            let partial = json!({"file_path": p.root.join("src/a.rs"), "offset": 1});
+            assert_eq!(p.denial("Read", partial), None);
+        }
+
+        #[test]
+        fn repeating_a_denied_call_runs_it() {
+            let p = Project::new();
+            let reason = p.bash("rg foo").unwrap();
+            assert!(reason.contains("repeat this exact call"));
+            assert!(reason.contains("mcp__infigraph__search"));
+            assert_eq!(p.bash("rg foo"), None);
+            assert!(p.bash("rg bar").is_some(), "other calls are still checked");
+        }
+
+        #[test]
+        fn failed_or_empty_lookups_open_the_fallback() {
+            let empty = "Search: 'x' (0 symbol results, 0 text matches)";
+            let found = "Search: 'x' (10 symbol results, 0 text matches)";
+            for (event, field, text, opens) in [
+                ("PostToolUse", "tool_response", empty, true),
+                ("PostToolUse", "tool_response", found, false),
+                ("PostToolUseFailure", "error", "Error: query failed", true),
+                (
+                    "PostToolUseFailure",
+                    "error",
+                    "Error: missing 'path' argument",
+                    false,
+                ),
+            ] {
+                let p = Project::new();
+                let mut input = json!({
+                    "hook_event_name": event,
+                    "tool_name": "mcp__infigraph__search",
+                });
+                input[field] = json!(text);
+                p.run(SEARCH_FALLBACK_SENTINEL_HOOK_SCRIPT, input);
+                assert_eq!(p.bash("rg foo").is_none(), opens, "{event}: {text}");
+            }
+        }
     }
 }

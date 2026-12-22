@@ -7,6 +7,15 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- PreToolUse enforce hook only denies calls the index can answer: searches and whole-file reads of code inside the project. Docs, config, images, files outside the project, filters on another command's output, and commands that do other work too now run. Repeating a denied call runs it, which replaces writing a timestamp file by hand
+
+### Fixed
+
+- PreToolUse enforce hook: denials reached Claude Code as "hook error: No stderr output". They now carry a reason that names the tool to use and the project path
+- Search-fallback hook read `tool_output`, a field Claude Code doesn't send, so an empty infigraph search never let raw tools through. It now reads `tool_response`, and also reacts to failed infigraph calls
+
 ## [3.2.18] - 2026-11-26
 
 ### Changed
