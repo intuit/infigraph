@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// Write/update project-level `.claude/CLAUDE.md` with infigraph instructions.
 /// Uses sentinel markers for idempotent managed-block replacement.
@@ -27,6 +27,12 @@ precise than grep. Plain grep/Read remain fine for non-code files or when Infigr
 - `trace_callers` / `find_all_references` before refactoring: grep can miss indirect callers.
 - `trace_callees` / `transitive_impact` to estimate blast radius.
 - Read files directly for non-code files, or when the Edit tool needs line numbers.
+
+### If a call is denied by the infigraph hook
+A PreToolUse hook redirects searches and whole-file reads of indexed code. Docs, config, command
+output and files outside the project are not affected. Use the tool its message names, with the
+project root as `path`. If infigraph fails or doesn't answer the question, repeat the denied call
+unchanged and it runs.
 
 ### Subagents
 Explore, Plan and code-reviewer subagents don't have access to MCP tools, so in this project they

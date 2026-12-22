@@ -128,6 +128,12 @@ still the right choice for non-code files or when Infigraph returns nothing.
 - `trace_callees` / `transitive_impact` to estimate blast radius instead of tracing by hand.
 - Read files directly for non-code files (configs, docs, manifests) or Edit line numbers.
 
+### If a call is denied by the infigraph hook
+A PreToolUse hook redirects searches and whole-file reads of indexed code. Docs, config, command
+output and files outside the project are not affected. Use the tool its message names, with the
+project root as `path`. If infigraph fails or doesn't answer the question, repeat the denied call
+unchanged and it runs.
+
 ### Common workflows
 - **Find code:** `search`, then `get_code_snippet` or `symbol_context` for detail
 - **Before editing:** `get_doc_context`
