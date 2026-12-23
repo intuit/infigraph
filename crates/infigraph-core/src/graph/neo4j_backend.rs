@@ -1442,7 +1442,8 @@ impl GraphBackend for Neo4jBackend {
                 let k_list: Vec<String> = kinds.iter().map(|k| format!("'{}'", escape(k))).collect();
                 format!(
                     "MATCH (fi:File {{repo: '{r}'}})-[:DEFINES]->(s:Symbol) WHERE s.kind IN [{}] \
-                     RETURN s.id AS id, s.name AS name, s.kind AS kind, s.file AS file, s.docstring AS docstring",
+                     RETURN s.id AS id, s.name AS name, s.kind AS kind, s.file AS file, s.docstring AS docstring, \
+                     s.start_line AS start_line, s.end_line AS end_line",
                     k_list.join(", ")
                 )
             }
@@ -1450,20 +1451,23 @@ impl GraphBackend for Neo4jBackend {
                 let r = escape(repo);
                 format!(
                     "MATCH (fi:File {{repo: '{r}'}})-[:DEFINES]->(s:Symbol) \
-                     RETURN s.id AS id, s.name AS name, s.kind AS kind, s.file AS file, s.docstring AS docstring"
+                     RETURN s.id AS id, s.name AS name, s.kind AS kind, s.file AS file, s.docstring AS docstring, \
+                     s.start_line AS start_line, s.end_line AS end_line"
                 )
             }
             (None, Some(kinds)) => {
                 let k_list: Vec<String> = kinds.iter().map(|k| format!("'{}'", escape(k))).collect();
                 format!(
                     "MATCH (s:Symbol) WHERE s.kind IN [{}] \
-                     RETURN s.id AS id, s.name AS name, s.kind AS kind, s.file AS file, s.docstring AS docstring",
+                     RETURN s.id AS id, s.name AS name, s.kind AS kind, s.file AS file, s.docstring AS docstring, \
+                     s.start_line AS start_line, s.end_line AS end_line",
                     k_list.join(", ")
                 )
             }
             (None, None) => {
                 "MATCH (s:Symbol) \
-                 RETURN s.id AS id, s.name AS name, s.kind AS kind, s.file AS file, s.docstring AS docstring"
+                 RETURN s.id AS id, s.name AS name, s.kind AS kind, s.file AS file, s.docstring AS docstring, \
+                 s.start_line AS start_line, s.end_line AS end_line"
                     .to_string()
             }
         };
@@ -1476,6 +1480,8 @@ impl GraphBackend for Neo4jBackend {
                 kind: r.get("kind").unwrap_or_default(),
                 file: r.get("file").unwrap_or_default(),
                 docstring: r.get("docstring").unwrap_or_default(),
+                start_line: r.get::<i64>("start_line").unwrap_or(0) as u32,
+                end_line: r.get::<i64>("end_line").unwrap_or(0) as u32,
             })
             .collect())
     }

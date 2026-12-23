@@ -3,6 +3,7 @@ pub mod bench;
 pub mod bridges;
 pub mod check;
 pub mod claude_md;
+pub mod clones;
 pub mod cluster;
 pub mod concerns;
 pub mod config;
