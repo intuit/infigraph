@@ -1,0 +1,8 @@
+[language]
+name = "mojo"
+extensions = [".mojo"]
+grammar = "tree-sitter-mojo"
+
+[[custom_edges]]
+name = "DECORATED_BY"
+capture = "decorates"

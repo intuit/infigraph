@@ -1,0 +1,21 @@
+[package]
+name = "tree-sitter-mojo"
+version = "0.25.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/oaustegard/tree-sitter-mojo"
+homepage = "https://github.com/intuit/infigraph"
+keywords = ["tree-sitter", "parser", "mojo", "grammar"]
+categories = ["parsing", "text-editors"]
+description = "Mojo grammar for tree-sitter (vendored from oaustegard/tree-sitter-mojo)"
+readme = "README.md"
+include = ["src/**", "Cargo.toml", "build.rs", "LICENSE", "README.md"]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tree-sitter = ">=0.22.6"
+
+[build-dependencies]
+cc = "1"

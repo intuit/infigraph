@@ -11,6 +11,7 @@ members = [
     "crates/infigraph-mcp",
     "crates/lsp-to-scip",
     "crates/tree-sitter-vb6",
+    "crates/tree-sitter-mojo",
 ]
 resolver = "2"
 
