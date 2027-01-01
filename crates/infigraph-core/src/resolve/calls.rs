@@ -274,15 +274,27 @@ pub(crate) fn resolve_pairs(
         }
     }
 
-    // Build a flat HashSet of all known symbol IDs for learned-store lookups
-    let all_symbol_ids: std::collections::HashSet<&str> = if learned_store.is_some() {
-        symbol_map
-            .values()
-            .flat_map(|v| v.iter().map(|(id, _, _)| id.as_str()))
-            .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
+    // Validate saved targets once against this project's current callable symbols.
+    let mut corrections = HashMap::new();
+    if let Some(store) = learned_store {
+        for p in &store.patterns {
+            if p.confidence >= 0.3
+                && p.source_file != p.resolved_to_file
+                && symbol_map.get(&p.call_name).is_some_and(|targets| {
+                    targets.iter().any(|(id, file, kind)| {
+                        id == &p.resolved_to_symbol
+                            && file == &p.resolved_to_file
+                            && matches!(kind.as_str(), "Method" | "Function")
+                    })
+                })
+            {
+                corrections.insert(
+                    (p.source_file.as_str(), p.call_name.as_str()),
+                    &p.resolved_to_symbol,
+                );
+            }
+        }
+    }
 
     // Parallel resolution: each file resolved independently, results merged
     struct FileResolveResult {
@@ -387,6 +399,19 @@ pub(crate) fn resolve_pairs(
                     _ => source_id.to_string(),
                 }
             };
+
+            // Corrections only key on file and name. Never apply one to multiple sites.
+            let mut counts = HashMap::new();
+            if !corrections.is_empty() {
+                for r in ext
+                    .relations
+                    .iter()
+                    .filter(|r| r.kind == RelationKind::Calls)
+                {
+                    let name = r.target_id.rsplit("::").next().unwrap_or(&r.target_id);
+                    *counts.entry(name).or_insert(0usize) += 1;
+                }
+            }
 
             for rel in &ext.relations {
                 if rel.kind != RelationKind::Calls {
@@ -504,15 +529,13 @@ pub(crate) fn resolve_pairs(
                 res.dangling += 1;
 
                 // Layer 3: Learned pattern lookup (from prior SCIP corrections).
-                if let Some(ls) = learned_store {
-                    if let Some(pattern) = ls.lookup(&ext.file, target_name) {
-                        if all_symbol_ids.contains(pattern.resolved_to_symbol.as_str()) {
-                            res.pairs
-                                .push((rel.source_id.clone(), pattern.resolved_to_symbol.clone()));
-                            res.resolved += 1;
-                            res.learned += 1;
-                            continue;
-                        }
+                if counts.get(target_name) == Some(&1) {
+                    if let Some(&target) = corrections.get(&(ext.file.as_str(), target_name)) {
+                        res.pairs
+                            .push((qualified_source_id(&rel.source_id), target.clone()));
+                        res.resolved += 1;
+                        res.learned += 1;
+                        continue;
                     }
                 }
 

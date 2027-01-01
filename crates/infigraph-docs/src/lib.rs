@@ -5,6 +5,7 @@ pub mod embed;
 pub mod extract;
 #[cfg(feature = "remote")]
 pub mod neo4j_store;
+mod pdf;
 pub mod search;
 pub mod store;
 pub mod watch;
@@ -15,7 +16,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
 
 use backend::DocBackend;
 use chunk::{Chunk, ChunkStrategy};
@@ -28,6 +28,41 @@ fn is_remote_mode() -> bool {
     std::env::var("INFIGRAPH_BACKEND")
         .map(|v| v == "neo4j")
         .unwrap_or(false)
+}
+
+/// Resolve the repository owner before writing external documents.
+pub fn document_prefix(root: &Path) -> Result<String> {
+    if !is_remote_mode() {
+        return Ok(String::new());
+    }
+    anyhow::ensure!(
+        cfg!(feature = "remote"),
+        "Remote document indexing requires a remote build"
+    );
+    let ns = infigraph_core::multi::Registry::load()?
+        .resolve_repo_namespace(root)
+        .filter(|ns| !ns.is_empty())
+        .context("Remote document indexing requires a registered repository namespace")?;
+    Ok(format!("{ns}/"))
+}
+
+pub fn update_index_embeddings(
+    store: &dyn DocBackend,
+    root: &Path,
+    chunks: &[&Chunk],
+    changed_files: &[&str],
+) -> Result<()> {
+    #[cfg(feature = "remote")]
+    if is_remote_mode() {
+        if let Ok(pg) = infigraph_core::meta::PostgresMetaStore::connect_from_env_cached() {
+            embed::update_doc_embeddings_remote(store, pg, chunks, changed_files)?;
+        } else {
+            eprintln!("Warning: remote mode but Postgres unavailable, skipping doc embeddings");
+        }
+        return Ok(());
+    }
+    embed::update_doc_embeddings(store, root, chunks, changed_files)?;
+    Ok(())
 }
 
 pub struct DocIndex {
@@ -76,6 +111,12 @@ impl DocIndex {
     pub fn init(&mut self) -> Result<()> {
         #[cfg(feature = "remote")]
         if is_remote_mode() {
+            // Watchers and the in-process MCP fallback open indexes directly.
+            if self.namespace.is_none() {
+                self.namespace = infigraph_core::multi::Registry::load()
+                    .ok()
+                    .and_then(|r| r.resolve_repo_namespace(&self.root));
+            }
             let neo = neo4j_store::Neo4jDocStore::connect_from_env()?;
             neo.init_schema()?;
             self.store = Some(Box::new(neo));
@@ -141,6 +182,11 @@ impl DocIndex {
     pub fn index(&self) -> Result<DocIndexResult> {
         let store = self.store.as_deref().context("call init() first")?;
 
+        // An unscoped stale-file diff could delete other repositories' documents.
+        anyhow::ensure!(
+            !is_remote_mode() || self.namespace.as_deref().is_some_and(|s| !s.is_empty()),
+            "Remote document indexing requires a registered repository namespace"
+        );
         let files = self.collect_doc_files()?;
         let total = files.len();
 
@@ -157,6 +203,7 @@ impl DocIndex {
 
         let existing_hashes = store.get_doc_hashes().unwrap_or_default();
 
+        let pipeline = pdf::Pipeline::new()?;
         let done = AtomicUsize::new(0);
         let root = &self.root;
         let ns = self.namespace.as_deref();
@@ -174,11 +221,8 @@ impl DocIndex {
                     None => raw_rel,
                 };
                 let bytes = std::fs::read(path).ok()?;
-                let hash = {
-                    let mut h = Sha256::new();
-                    h.update(&bytes);
-                    format!("{:x}", h.finalize())
-                };
+                let ext = path.extension()?.to_string_lossy().to_lowercase();
+                let hash = pipeline.hash(&bytes, &ext);
 
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 let pct = n * 100 / total;
@@ -187,22 +231,27 @@ impl DocIndex {
                     eprintln!("Doc indexing: {}/{} ({}%)", n, total, pct);
                 }
 
-                if existing_hashes.get(&rel).map(|s| s.as_str()) == Some(hash.as_str()) {
+                let previous = existing_hashes.get(&rel);
+                if previous == Some(&hash) {
                     return None;
                 }
 
-                let ext = path.extension()?.to_string_lossy().to_lowercase();
-                let doc = extract::extract_document(path, &bytes, &ext).ok()?;
-                let strategy = ChunkStrategy::for_extension(&ext);
-                let chunks = chunk::chunk_document(&doc, &rel, &hash, strategy);
-                Some((
-                    ExtractedDoc {
-                        file: rel,
-                        content_hash: hash,
-                        ..doc
-                    },
-                    chunks,
-                ))
+                let (doc, chunks) =
+                    prepare_document(&pipeline, path, &bytes, &ext, rel, hash).ok()?;
+                if previous == Some(&doc.content_hash) {
+                    return None;
+                }
+                // Preserve successful conversions, but keep a native fallback current.
+                if previous.is_some_and(|h| !h.ends_with("-partial"))
+                    && doc.content_hash.ends_with("-partial")
+                {
+                    eprintln!(
+                        "[docs] Keeping previous index for {} until document conversion succeeds",
+                        path.display()
+                    );
+                    return None;
+                }
+                Some((doc, chunks))
             })
             .collect();
 
@@ -221,20 +270,7 @@ impl DocIndex {
         if total_chunks > 0 && !self.skip_file_embeddings {
             let all_chunks: Vec<&Chunk> = results.iter().flat_map(|(_, c)| c.iter()).collect();
             let changed_files: Vec<&str> = results.iter().map(|(d, _)| d.file.as_str()).collect();
-            #[cfg(feature = "remote")]
-            if is_remote_mode() {
-                if let Ok(pg) = infigraph_core::meta::PostgresMetaStore::connect_from_env_cached() {
-                    embed::update_doc_embeddings_remote(store, pg, &all_chunks, &changed_files)?;
-                } else {
-                    eprintln!(
-                        "Warning: remote mode but Postgres unavailable, skipping doc embeddings"
-                    );
-                }
-            } else {
-                embed::update_doc_embeddings(store, &self.root, &all_chunks, &changed_files)?;
-            }
-            #[cfg(not(feature = "remote"))]
-            embed::update_doc_embeddings(store, &self.root, &all_chunks, &changed_files)?;
+            update_index_embeddings(store, &self.root, &all_chunks, &changed_files)?;
         }
 
         // Prune stale docs: remove entries for files that no longer exist on disk.
@@ -254,13 +290,18 @@ impl DocIndex {
                     })
                 })
                 .collect();
+            let confluence = ns.map_or_else(
+                || "confluence://".to_string(),
+                |n| format!("{n}/confluence://"),
+            );
             let stale: Vec<String> = existing_hashes
                 .keys()
                 .filter(|k| match ns {
                     Some(prefix) => k.starts_with(&format!("{prefix}/")),
                     None => true,
                 })
-                .filter(|k| !current_files.contains(k.as_str()))
+                // Confluence sync owns deletion of pages missing from its space.
+                .filter(|k| !k.starts_with(&confluence) && !current_files.contains(k.as_str()))
                 .cloned()
                 .collect();
             if !stale.is_empty() {
@@ -292,7 +333,7 @@ impl DocIndex {
 
         // BFS: follow links to docs outside the doc root but within the repo
         let bfs_discovered = if let Some(repo_root) = find_repo_root(&self.root) {
-            let n = self.bfs_follow_links(store, &mut all_doc_ids, &repo_root, 2, 50)?;
+            let n = self.bfs_follow_links(&pipeline, store, &mut all_doc_ids, &repo_root, 2, 50)?;
             if n > 0 {
                 eprintln!("BFS: discovered and indexed {} doc(s) outside root", n);
             }
@@ -350,6 +391,7 @@ impl DocIndex {
 
     fn bfs_follow_links(
         &self,
+        pipeline: &pdf::Pipeline,
         store: &dyn DocBackend,
         indexed_docs: &mut HashSet<String>,
         repo_root: &Path,
@@ -468,26 +510,16 @@ impl DocIndex {
                         Ok(b) => b,
                         Err(_) => continue,
                     };
-                    let hash = {
-                        let mut h = Sha256::new();
-                        h.update(&bytes);
-                        format!("{:x}", h.finalize())
-                    };
                     let ext = match abs.extension() {
                         Some(e) => e.to_string_lossy().to_lowercase(),
                         None => continue,
                     };
-                    let doc = match extract::extract_document(&abs, &bytes, &ext) {
-                        Ok(d) => d,
-                        Err(_) => continue,
+                    let hash = pipeline.hash(&bytes, &ext);
+                    let Ok((doc, chunks)) =
+                        prepare_document(pipeline, &abs, &bytes, &ext, rel_id.clone(), hash)
+                    else {
+                        continue;
                     };
-                    let strategy = ChunkStrategy::for_extension(&ext);
-                    let doc = ExtractedDoc {
-                        file: rel_id.clone(),
-                        content_hash: hash.clone(),
-                        ..doc
-                    };
-                    let chunks = chunk::chunk_document(&doc, &rel_id, &hash, strategy);
 
                     let docs_ref = vec![&doc];
                     let chunks_ref: Vec<&Chunk> = chunks.iter().collect();
@@ -545,6 +577,84 @@ impl DocIndex {
 
         Ok(total_new)
     }
+}
+
+/// Shared conversion for a batch of in-memory Markdown pages.
+pub struct MarkdownPages(pdf::Pipeline);
+
+impl MarkdownPages {
+    pub fn new() -> Result<Self> {
+        Ok(Self(pdf::Pipeline::new()?))
+    }
+
+    pub fn fingerprint(&self) -> String {
+        self.0.hash(b"", "md")
+    }
+
+    pub fn prepare(
+        &self,
+        file: String,
+        title: &str,
+        content: &str,
+    ) -> Result<(ExtractedDoc, Vec<Chunk>)> {
+        let bytes = content.as_bytes();
+        let hash = self.0.hash(bytes, "md");
+        let (mut doc, chunks) =
+            prepare_document(&self.0, Path::new(&file), bytes, "md", file.clone(), hash)?;
+        // Abort the batch before writing documents or advancing a sync cursor.
+        anyhow::ensure!(
+            !doc.content_hash.ends_with("-partial"),
+            "Docling conversion failed for {file}"
+        );
+        doc.title = Some(title.to_owned());
+        doc.page_count = Some(1);
+        Ok((doc, chunks))
+    }
+}
+
+fn prepare_document(
+    pipeline: &pdf::Pipeline,
+    path: &Path,
+    bytes: &[u8],
+    ext: &str,
+    file: String,
+    mut hash: String,
+) -> Result<(ExtractedDoc, Vec<Chunk>)> {
+    let mut doc = match pipeline.convert_document(bytes, ext) {
+        Ok(Some(text)) => ExtractedDoc {
+            file: String::new(),
+            title: text
+                .lines()
+                .find(|s| !s.trim().is_empty())
+                .map(|line| line.trim_start_matches('#').trim().to_owned()),
+            content_hash: String::new(),
+            format: extract::document_format(ext)?,
+            text,
+            page_count: None,
+        },
+        Ok(None) => extract::extract_document(path, bytes, ext)?,
+        Err(e) => {
+            eprintln!("[docs] {}: {e:#}", path.display());
+            hash.push_str("-partial");
+            extract::extract_document(path, bytes, ext)?
+        }
+    };
+    if ext == "pdf" {
+        if let Err(e) = pipeline.enrich(bytes, &mut doc) {
+            eprintln!("[docs] {}: {e}", path.display());
+            // Keep useful native pages searchable without caching a failed conversion as complete.
+            hash.push_str("-partial");
+        }
+    }
+    doc.file = file;
+    doc.content_hash = hash;
+    let chunks = chunk::chunk_document(
+        &doc,
+        &doc.file,
+        &doc.content_hash,
+        ChunkStrategy::for_extension(ext),
+    );
+    Ok((doc, chunks))
 }
 
 fn find_repo_root(start: &Path) -> Option<PathBuf> {

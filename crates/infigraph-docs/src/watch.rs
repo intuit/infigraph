@@ -13,17 +13,28 @@ pub fn watch_docs(
     stop_rx: mpsc::Receiver<()>,
     log_prefix: &str,
 ) -> Result<()> {
+    watch_docs_with_ready(root, debounce_ms, stop_rx, log_prefix, || {})
+}
+
+pub fn watch_docs_with_ready(
+    root: &Path,
+    debounce_ms: u64,
+    stop_rx: mpsc::Receiver<()>,
+    log_prefix: &str,
+    ready: impl FnOnce(),
+) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let config = Config::default().with_poll_interval(Duration::from_millis(debounce_ms));
     let mut watcher = notify::RecommendedWatcher::new(tx, config)?;
     watcher.watch(root, RecursiveMode::Recursive)?;
+    ready();
 
     let debounce = Duration::from_millis(debounce_ms);
     let mut last_reindex = Instant::now();
     let mut pending = false;
 
     loop {
-        if stop_rx.try_recv().is_ok() {
+        if !matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             eprintln!("[{log_prefix}] stopped");
             break;
         }

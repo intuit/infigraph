@@ -38,6 +38,7 @@ pub fn extract_entities(
         let mut kind = None;
         let mut docstring = None;
         let mut decorator = None;
+        let mut owner = None;
         let mut params_capture: Option<String> = None;
         let mut return_type_capture: Option<String> = None;
         let mut route_method: Option<String> = None;
@@ -51,6 +52,38 @@ pub fn extract_entities(
             let node = capture.node;
 
             match cap_name {
+                "owner" => owner = Some(node_text(node, source)),
+                "mcp.name" => {
+                    name_text = Some(format!("mcp:{}", node_text(node, source)));
+                }
+                "mcp.handler" => {
+                    def_node = Some(node);
+                    kind = Some(if node.kind() == "call_expression" {
+                        SymbolKind::Variable
+                    } else {
+                        SymbolKind::Function
+                    });
+                }
+                "mcp.call" => {
+                    // Calls in top-level anonymous callbacks lack an indexed caller.
+                    let mut parent = node.parent();
+                    while let Some(p) = parent {
+                        if matches!(p.kind(), "function_declaration" | "method_definition") {
+                            break;
+                        }
+                        if matches!(p.kind(), "arrow_function" | "function_expression") {
+                            if p.parent().is_some_and(|v| v.kind() == "arguments") {
+                                let pos = node.start_position();
+                                name_text =
+                                    Some(format!("mcp-call@{}:{}", pos.row + 1, pos.column));
+                                def_node = Some(p);
+                                kind = Some(SymbolKind::Function);
+                            }
+                            break;
+                        }
+                        parent = p.parent();
+                    }
+                }
                 "func.name" => {
                     name_text = Some(node_text(node, source));
                     if kind.is_none() {
@@ -177,7 +210,7 @@ pub fn extract_entities(
 
         // Prepend decorator/attribute text to docstring for searchability
         // If no decorator from query capture, try AST-based extraction (Rust attrs, Go comments, C# attrs)
-        if decorator.is_none() {
+        if decorator.is_none() && language != "graphql" {
             if let Some(node) = def_node {
                 decorator = find_preceding_attributes(node, source);
             }
@@ -206,8 +239,11 @@ pub fn extract_entities(
                 _ => hash_node(node, source),
             };
 
-            // Find parent class for methods by walking up the AST
-            let parent_class = find_parent_class(node, source);
+            let parent_class = if language == "graphql" {
+                owner
+            } else {
+                find_parent_class(node, source)
+            };
             let id = if let Some(ref cls) = parent_class {
                 format!("{}::{}::{}", file, cls, name)
             } else {
@@ -309,6 +345,18 @@ pub fn extract_entities(
     for sym in symbols {
         seen.entry(sym.id.clone())
             .and_modify(|existing: &mut Symbol| {
+                // A local binding in a JS class can share its ID with a later method.
+                if language == "javascript" && sym.parent.is_some() && sym.kind != existing.kind {
+                    if sym.kind == SymbolKind::Method
+                        && matches!(existing.kind, SymbolKind::Variable | SymbolKind::Function)
+                    {
+                        existing.clone_from(&sym);
+                        return;
+                    }
+                    if existing.kind == SymbolKind::Method {
+                        return;
+                    }
+                }
                 if sym.kind == SymbolKind::Test && existing.kind == SymbolKind::Function {
                     existing.kind = sym.kind.clone();
                 }
@@ -903,6 +951,37 @@ mod tests {
         assert_eq!(symbols.len(), 1);
         assert_eq!(symbols[0].kind, crate::model::SymbolKind::Module);
         assert_eq!(symbols[0].name, "MyModule");
+    }
+
+    #[test]
+    fn mcp_callbacks_and_factories_have_separate_indexed_owners() {
+        let grammar = tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
+        let src = br#"function setup() {
+            server.registerTool("first", {}, async () => 1);
+            server.registerTool(SECOND, {}, wrap(handler));
+            server.registerTool("third", {}, namedHandler);
+            unrelated.tool("other", () => 0);
+        }
+        program.action(async () => client.callTool({name:"first"}));"#;
+        let mut parser = Parser::new();
+        parser.set_language(&grammar).unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let query = tree_sitter::Query::new(
+            &grammar,
+            include_str!("../../../infigraph-languages/languages/typescript/entities.scm"),
+        )
+        .unwrap();
+        let symbols = extract_entities("tools.ts", src, tree.root_node(), &query, "typescript");
+        let mut ids: Vec<_> = symbols
+            .iter()
+            .filter(|s| s.name.starts_with("mcp"))
+            .map(|s| (s.name.as_str(), s.span.start_line))
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            [("mcp-call@7:35", 7), ("mcp:SECOND", 3), ("mcp:first", 2)]
+        );
     }
 
     #[test]

@@ -1086,12 +1086,57 @@ pub(crate) fn install_clear_guard_hook(home: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+// Claude permits several commands in one group. Keep unrelated handlers and
+// group matchers intact, even if the verifier changes installation path.
+fn update_stop(groups: &mut Vec<serde_json::Value>, mut install: Option<&str>) {
+    groups.retain_mut(|group| {
+        let Some(commands) = group.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+            return true;
+        };
+        let was_empty = commands.is_empty();
+        commands.retain_mut(|handler| {
+            if !handler["command"]
+                .as_str()
+                .is_some_and(|c| c.ends_with(" --infigraph-verify-stop"))
+            {
+                return true;
+            }
+            let Some(command) = install.take() else {
+                return false;
+            };
+            handler["command"] = json!(command);
+            true
+        });
+        was_empty || !commands.is_empty()
+    });
+    if let Some(command) = install {
+        groups.push(json!({"hooks":[{"type":"command","command":command,"timeout":5}]}));
+    }
+}
+
+fn save_hook_settings(path: &std::path::Path, settings: &serde_json::Value) -> Result<()> {
+    let target = if path.exists() {
+        path.canonicalize()?
+    } else {
+        path.to_owned()
+    };
+    let mut file = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
+    serde_json::to_writer_pretty(&mut file, settings)?;
+    if let Ok(metadata) = target.metadata() {
+        file.as_file().set_permissions(metadata.permissions())?;
+    }
+    file.persist(target)?;
+    Ok(())
+}
+
 pub(crate) fn install_session_end_hook(home: &std::path::Path) -> Result<()> {
     let hooks_dir = home.join(".claude").join("hooks");
     std::fs::create_dir_all(&hooks_dir)?;
 
     let hook_path = hooks_dir.join("infigraph-session-end-save.sh");
-    std::fs::write(&hook_path, SESSION_END_SAVE_HOOK_SCRIPT)?;
+    if std::fs::read_to_string(&hook_path).as_deref().ok() != Some(SESSION_END_SAVE_HOOK_SCRIPT) {
+        std::fs::write(&hook_path, SESSION_END_SAVE_HOOK_SCRIPT)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1107,6 +1152,7 @@ pub(crate) fn install_session_end_hook(home: &std::path::Path) -> Result<()> {
         json!({})
     };
 
+    let original = settings.clone();
     if settings.get("hooks").is_none() {
         settings["hooks"] = json!({});
     }
@@ -1119,73 +1165,43 @@ pub(crate) fn install_session_end_hook(home: &std::path::Path) -> Result<()> {
         }]
     });
 
-    let session_end = settings["hooks"]
-        .get("SessionEnd")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let stop = &mut settings["hooks"]["Stop"];
+    if stop.is_null() {
+        *stop = json!([]);
+    }
+    let handlers = stop
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("hooks.Stop must be an array"))?;
+    let exe = std::env::current_exe()?;
+    let command = format!(
+        "'{}' --infigraph-verify-stop",
+        exe.to_string_lossy().replace('\'', "'\\''")
+    );
+    update_stop(handlers, Some(&command));
 
-    let already_exists = session_end.iter().any(|entry| {
-        entry
-            .get("hooks")
-            .and_then(|h| h.as_array())
-            .map(|hooks| {
-                hooks.iter().any(|h| {
-                    h.get("command")
-                        .and_then(|c| c.as_str())
-                        .map(|c| c.contains("infigraph-session-end"))
-                        .unwrap_or(false)
+    for event in ["SessionEnd", "PreCompact"] {
+        let groups = &mut settings["hooks"][event];
+        if groups.is_null() {
+            *groups = json!([]);
+        }
+        let groups = groups
+            .as_array_mut()
+            .ok_or_else(|| anyhow::anyhow!("hooks.{event} must be an array"))?;
+        if !groups.iter().any(|group| {
+            group["hooks"].as_array().is_some_and(|commands| {
+                commands.iter().any(|h| {
+                    h["command"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("infigraph-session-end"))
                 })
             })
-            .unwrap_or(false)
-    });
-
-    if !already_exists {
-        let mut arr = session_end;
-        arr.push(hook_entry.clone());
-        settings["hooks"]["SessionEnd"] = serde_json::Value::Array(arr);
-        let pretty = serde_json::to_string_pretty(&settings)?;
-        std::fs::write(&settings_path, pretty)?;
-        println!("  Added SessionEnd hook to {}", settings_path.display());
-    } else {
-        println!("  SessionEnd session-end hook already configured");
+        }) {
+            groups.push(hook_entry.clone());
+        }
     }
-
-    // Also register for PreCompact — the same script handles both events
-    // (reads .trigger for PreCompact, .reason for SessionEnd), so pre-compaction
-    // context gets the same transcript-backup safety net as session-end does.
-    let pre_compact = settings["hooks"]
-        .get("PreCompact")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let pre_compact_exists = pre_compact.iter().any(|entry| {
-        entry
-            .get("hooks")
-            .and_then(|h| h.as_array())
-            .map(|hooks| {
-                hooks.iter().any(|h| {
-                    h.get("command")
-                        .and_then(|c| c.as_str())
-                        .map(|c| c.contains("infigraph-session-end"))
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false)
-    });
-
-    if !pre_compact_exists {
-        let mut arr = pre_compact;
-        arr.push(hook_entry);
-        settings["hooks"]["PreCompact"] = serde_json::Value::Array(arr);
-        let pretty = serde_json::to_string_pretty(&settings)?;
-        std::fs::write(&settings_path, pretty)?;
-        println!("  Added PreCompact hook to {}", settings_path.display());
-    } else {
-        println!("  PreCompact session-end hook already configured");
+    if original != settings {
+        save_hook_settings(&settings_path, &settings)?;
     }
-
     Ok(())
 }
 
@@ -1472,6 +1488,7 @@ pub(crate) fn uninstall_hooks(home: &std::path::Path) -> Result<()> {
     if settings_path.is_file() {
         let content = std::fs::read_to_string(&settings_path)?;
         if let Ok(mut settings) = serde_json::from_str::<serde_json::Value>(&content) {
+            let original = settings.clone();
             let infigraph_hook = |entry: &serde_json::Value| -> bool {
                 entry
                     .get("hooks")
@@ -1486,6 +1503,12 @@ pub(crate) fn uninstall_hooks(home: &std::path::Path) -> Result<()> {
                     })
                     .unwrap_or(false)
             };
+            if let Some(stop) = settings["hooks"]
+                .get_mut("Stop")
+                .and_then(|v| v.as_array_mut())
+            {
+                update_stop(stop, None);
+            }
             for event in &[
                 "PreToolUse",
                 "UserPromptSubmit",
@@ -1509,8 +1532,9 @@ pub(crate) fn uninstall_hooks(home: &std::path::Path) -> Result<()> {
                     }
                 }
             }
-            let pretty = serde_json::to_string_pretty(&settings)?;
-            std::fs::write(&settings_path, pretty)?;
+            if original != settings {
+                save_hook_settings(&settings_path, &settings)?;
+            }
         }
     }
 
@@ -1681,6 +1705,54 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn stop_hook_is_idempotent_and_preserves_other_commands() {
+        let (_tmp, home) = setup_home();
+        let path = home.join(".claude/settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let own = json!({"type":"command","command":"old --infigraph-verify-stop"});
+        let keep = json!({"type":"command","command":"keep"});
+        for commands in [
+            json!([own, keep]),
+            json!([keep, own]),
+            json!([own, keep, own]),
+        ] {
+            let initial = json!({"hooks":{"Stop":[{"matcher":"*","hooks":commands}]}});
+            std::fs::write(&path, initial.to_string()).unwrap();
+            let read = || -> serde_json::Value {
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+            };
+            install_session_end_hook(&home).unwrap();
+            let installed = read();
+            let stop = installed["hooks"]["Stop"].as_array().unwrap();
+            assert_eq!(stop.len(), 1);
+            let handlers = stop[0]["hooks"].as_array().unwrap();
+            assert_eq!(handlers.len(), 2);
+            assert!(handlers.contains(&keep));
+            // Preserve custom formatting on a no-op reinstall.
+            let compact = installed.to_string();
+            std::fs::write(&path, &compact).unwrap();
+            install_session_end_hook(&home).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), compact);
+            uninstall_hooks(&home).unwrap();
+            assert_eq!(
+                read()["hooks"]["Stop"],
+                json!([{"matcher":"*","hooks":[keep]}])
+            );
+        }
+    }
+
+    #[test]
+    fn stop_install_does_not_write_partial_settings() {
+        let (_tmp, home) = setup_home();
+        let path = home.join(".claude/settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let initial = json!({"hooks":{"PreCompact":"malformed"}}).to_string();
+        std::fs::write(&path, &initial).unwrap();
+        assert!(install_session_end_hook(&home).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
     }
 
     #[test]

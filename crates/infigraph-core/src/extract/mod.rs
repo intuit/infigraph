@@ -25,8 +25,31 @@ pub fn extract_file(path: &str, source: &[u8], pack: &LanguagePack) -> Result<Fi
             let mut parser = cell.borrow_mut();
             parser.set_language(grammar)?;
 
+            // The GraphQL grammar requires braces on schema extensions and rejects
+            // escapes. Mask only the parser input, preserving original byte spans.
+            let mut input = std::borrow::Cow::Borrowed(source);
+            if pack.name == "graphql" {
+                static MASK: std::sync::LazyLock<regex::bytes::Regex> =
+                    std::sync::LazyLock::new(|| {
+                        regex::bytes::Regex::new(
+                            r#"\A\s*extend\s+schema(?:\s*@\w+(?:\s*\((?:[^()"]|"(?:\\.|[^"\\])*")*\))?)+|\\["\\]?"#,
+                        )
+                        .unwrap()
+                    });
+                for m in MASK.find_iter(source) {
+                    if m.as_bytes()[0] == b'\\' {
+                        input.to_mut()[m.range()].fill(b'x');
+                    } else if source[m.end()..].iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                        for b in &mut input.to_mut()[m.range()] {
+                            if !b.is_ascii_whitespace() {
+                                *b = b' ';
+                            }
+                        }
+                    }
+                }
+            }
             let tree = parser
-                .parse(source, None)
+                .parse(input.as_ref(), None)
                 .ok_or_else(|| anyhow::anyhow!("failed to parse {}", path))?;
 
             let root = tree.root_node();
@@ -50,7 +73,12 @@ pub fn extract_file(path: &str, source: &[u8], pack: &LanguagePack) -> Result<Fi
                     inherit_decompose_query.as_deref(),
                 )
             };
-            let stmts = extract_statements_for_symbols(root, source, &symbols);
+            // GraphQL methods are schema fields with no executable bodies.
+            let stmts = if pack.name == "graphql" {
+                Vec::new()
+            } else {
+                extract_statements_for_symbols(root, source, &symbols)
+            };
             Ok((symbols, relations, stmts))
         })?,
         ParserBackend::Custom(extractor) => {

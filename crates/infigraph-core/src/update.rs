@@ -65,6 +65,9 @@ pub fn version_newer(latest: &str, current: &str) -> bool {
 }
 
 pub fn check_for_update_background() -> Option<std::thread::JoinHandle<()>> {
+    if std::env::var("INFIGRAPH_CHECK_UPDATES").as_deref() != Ok("1") {
+        return None;
+    }
     let cache_path = update_cache_path()?;
 
     if let Ok(content) = std::fs::read_to_string(&cache_path) {

@@ -92,29 +92,82 @@ pub fn query_deps(backend: &dyn GraphBackend) -> Result<Vec<DepEntry>> {
 }
 
 /// Extract the package's own name from a manifest file at `root`.
-/// Checks pyproject.toml, package.json, Cargo.toml (in that order).
 pub fn extract_package_name(root: &Path) -> Option<String> {
-    for (file, extractor) in [
+    published_packages(root)
+        .into_iter()
+        .next()
+        .map(|(_, name)| name)
+}
+
+pub(crate) fn published_packages(root: &Path) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for (ecosystem, file, extract) in [
         (
+            "pip",
             "pyproject.toml",
             extract_name_pyproject as fn(&str) -> Option<String>,
         ),
-        ("package.json", extract_name_package_json),
-        ("Cargo.toml", extract_name_cargo_toml),
+        ("npm", "package.json", extract_name_package_json),
+        ("cargo", "Cargo.toml", extract_name_cargo_toml),
+        ("go", "go.mod", |s| {
+            s.lines().find_map(|line| {
+                let mut parts = line.split_whitespace();
+                if parts.next()? != "module" {
+                    return None;
+                }
+                Some(parts.next()?.trim_matches('"').to_owned())
+            })
+        }),
+        ("maven", "pom.xml", pom_name),
     ] {
-        let path = root.join(file);
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            if let Some(name) = extractor(&content) {
-                return Some(name);
-            }
+        if let Some(name) = std::fs::read_to_string(root.join(file))
+            .ok()
+            .and_then(|s| extract(&s))
+            .filter(|v| !v.is_empty())
+        {
+            out.push((ecosystem, name));
         }
     }
-    None
+    if let (Some(group), Some(name)) = (
+        gradle_value(root, "build.gradle", "group"),
+        gradle_value(root, "settings.gradle", "rootProject.name"),
+    ) {
+        out.push(("maven", format!("{group}:{name}")));
+    }
+    out
+}
+
+fn pom_name(xml: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Coordinates {
+        group_id: Option<String>,
+        artifact_id: String,
+        parent: Option<Box<Coordinates>>,
+    }
+    let p: Coordinates = quick_xml::de::from_str(xml).ok()?;
+    let group = p.group_id.or_else(|| p.parent?.group_id)?;
+    let name = format!("{}:{}", group.trim(), p.artifact_id.trim());
+    (!name.contains('$') && !group.trim().is_empty() && !p.artifact_id.trim().is_empty())
+        .then_some(name)
+}
+
+fn gradle_value(root: &Path, file: &str, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(file))
+        .or_else(|_| std::fs::read_to_string(root.join(format!("{file}.kts"))))
+        .ok()?;
+    let re = regex::Regex::new(&format!(
+        r#"(?m)^[ \t]*{}(?:[ \t]*=[ \t]*|[ \t]+)["']([a-zA-Z0-9_.-]+)["'][ \t]*;?[ \t]*$"#,
+        regex::escape(key)
+    ))
+    .ok()?;
+    Some(re.captures(&text)?[1].to_owned())
 }
 
 fn extract_name_pyproject(content: &str) -> Option<String> {
     let v: toml::Value = content.parse().ok()?;
-    v.get("project")?
+    v.get("project")
+        .or_else(|| v.get("tool")?.get("poetry"))?
         .get("name")?
         .as_str()
         .map(|s| s.to_string())
@@ -133,7 +186,7 @@ fn extract_name_cargo_toml(content: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn parse_manifest(path: &Path) -> Result<ManifestResult> {
+pub(crate) fn parse_manifest(path: &Path) -> Result<ManifestResult> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let content = std::fs::read_to_string(path)?;
 
@@ -371,7 +424,7 @@ fn parse_pom_xml(content: &str, path: &Path) -> Result<ManifestResult> {
 fn parse_gradle(content: &str, path: &Path) -> Result<ManifestResult> {
     // Match: implementation 'group:artifact:version' or testImplementation("...")
     let re = regex::Regex::new(
-        r#"(?:implementation|api|compileOnly|runtimeOnly|testImplementation|testCompileOnly|annotationProcessor)\s*[("']([^"'()]+)[)"']"#
+        r#"(?:implementation|api|compileOnly|runtimeOnly|testImplementation|testCompileOnly|annotationProcessor)\s*\(?\s*["']([^"'()]+)["']"#
     ).unwrap();
 
     let mut deps = Vec::new();

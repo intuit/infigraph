@@ -2,6 +2,7 @@ mod agent;
 mod analysis_commands;
 mod commands;
 mod config_targets;
+mod correction;
 mod git_commands;
 mod graph_commands;
 mod group_commands;
@@ -12,6 +13,7 @@ mod install;
 mod pipeline_commands;
 mod scip_download;
 mod search_commands;
+mod verification;
 mod viz_commands;
 
 use std::path::{Path, PathBuf};
@@ -60,6 +62,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Verify and conservatively correct draft answers from JSON lines on stdin
+    VerifyAnswer,
     /// Initialize infigraph in the current project
     Init {
         /// Associate with a repo group (writes multi-repo instructions for agents)
@@ -160,7 +164,23 @@ enum Commands {
     },
 
     /// Install infigraph MCP server config for AI coding agents
-    Install,
+    Install {
+        /// Register MCP for this agent only (e.g. codex, claude, cursor). Repeat for multiple agents.
+        #[arg(long)]
+        agent: Vec<String>,
+        /// Register MCP for every supported agent.
+        #[arg(long, conflicts_with = "agent")]
+        all_agents: bool,
+        /// Install Claude search enforcement (blocks fallback tools), edit tracking and tool allowlist.
+        #[arg(long)]
+        hooks: bool,
+        /// Install Claude session hooks, including transcript capture.
+        #[arg(long)]
+        session_hooks: bool,
+        /// Write global Claude instructions, reindex command and Cursor/Windsurf rules.
+        #[arg(long)]
+        instructions: bool,
+    },
 
     /// Uninstall infigraph MCP server config from AI coding agents
     Uninstall,
@@ -627,7 +647,7 @@ enum Commands {
         action: PipelineAction,
     },
 
-    /// LM2 adaptive context: ranked code + sessions + skeleton in one query
+    /// Gather ranked code, documents, sessions and file structure with LM2
     #[command(alias = "mc")]
     MemoryContext {
         /// Natural language query
@@ -638,12 +658,15 @@ enum Commands {
         /// Depth tier: auto, L1, L2, L3
         #[arg(short, long, default_value = "auto")]
         depth: String,
-        /// Sources to include: code,sessions,skeleton
-        #[arg(short, long, default_value = "code,sessions,skeleton")]
+        /// Auto-select sources or specify comma-separated code, docs, sessions and skeleton
+        #[arg(short, long, default_value = "auto")]
         sources: String,
         /// Max code results
         #[arg(short = 'n', long, default_value = "10")]
         limit: usize,
+        /// Maximum estimated context tokens (4 bytes each), including headings and constraints
+        #[arg(long)]
+        token_budget: Option<u64>,
     },
 
     /// Consolidate similar sessions + build symbol clusters + purge expired
@@ -787,15 +810,26 @@ pub(crate) enum PipelineAction {
 }
 
 fn main() -> Result<()> {
+    // Hooks must not start watchers, check for updates, or write to stdout.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--infigraph-verify-stop")
+    {
+        let _ = verification::on_stop();
+        return Ok(());
+    }
+
     // ANTLR parsers recurse deeply; Rayon's default 2MB stack overflows.
     // Windows default main-thread stack is 1MB — also too small.
     let _ = rayon::ThreadPoolBuilder::new()
         .stack_size(32 * 1024 * 1024)
         .build_global();
 
-    let update_handle = infigraph_core::update::check_for_update_background();
-
     let cli = Cli::parse();
+    if matches!(cli.command, Commands::VerifyAnswer) {
+        return correction::run();
+    }
+    let update_handle = infigraph_core::update::check_for_update_background();
     let root = cli.root.unwrap_or_else(|| PathBuf::from("."));
 
     let should_auto_watch = !matches!(
@@ -806,7 +840,7 @@ fn main() -> Result<()> {
             | Commands::ScipEnrich { .. }
             | Commands::Delete
             | Commands::Update
-            | Commands::Install
+            | Commands::Install { .. }
             | Commands::Uninstall
             | Commands::Init { .. }
             | Commands::Languages
@@ -834,6 +868,7 @@ fn main() -> Result<()> {
 
 fn run(command: Commands, root: &Path) -> Result<()> {
     match command {
+        Commands::VerifyAnswer => correction::run(),
         Commands::Init { group, quick, yes } => cmd_init(root, group.as_deref(), quick, yes),
         Commands::Index { full, no_embed } => cmd_index(root, full, no_embed),
         Commands::Stats => cmd_stats(root),
@@ -860,7 +895,13 @@ fn run(command: Commands, root: &Path) -> Result<()> {
         Commands::Callees { symbol } => cmd_callees(root, &symbol),
         Commands::DeadCode => cmd_dead_code(root),
         Commands::Impact { symbol, depth } => cmd_impact(root, &symbol, depth),
-        Commands::Install => cmd_install(),
+        Commands::Install {
+            agent,
+            all_agents,
+            hooks,
+            session_hooks,
+            instructions,
+        } => cmd_install(&agent, all_agents, hooks, session_hooks, instructions),
         Commands::Uninstall => cmd_uninstall(),
         Commands::Bench { n } => {
             let registry = bundled_registry()?;
@@ -899,23 +940,21 @@ fn run(command: Commands, root: &Path) -> Result<()> {
         Commands::Watch { debounce } => cmd_watch(root, debounce),
         Commands::WatchStop => cmd_watch_stop(root),
         Commands::WatchStatus => cmd_watch_status(root),
-        Commands::IndexDocs => {
+        Commands::IndexDocs | Commands::ReindexDocs => {
             #[cfg(feature = "remote")]
-            let doc_ns = if std::env::var("INFIGRAPH_BACKEND")
-                .map(|v| v == "neo4j")
-                .unwrap_or(false)
-            {
-                infigraph_core::multi::Registry::load()
-                    .ok()
-                    .and_then(|reg| reg.resolve_repo_namespace(root))
+            if std::env::var("INFIGRAPH_BACKEND").as_deref() == Ok("neo4j") {
+                let ns = infigraph_core::multi::Registry::load()?
+                    .resolve_repo_namespace(root)
+                    .context("Remote document indexing needs a registered group. Run infigraph group build <group> instead.")?;
+                // Shared stores use incremental, namespace-scoped updates even on reindex.
+                return cmd_index_docs(root, Some(&ns));
+            }
+            if matches!(command, Commands::ReindexDocs) {
+                cmd_reindex_docs(root)
             } else {
-                None
-            };
-            #[cfg(not(feature = "remote"))]
-            let doc_ns: Option<String> = None;
-            cmd_index_docs(root, doc_ns.as_deref())
+                cmd_index_docs(root, None)
+            }
         }
-        Commands::ReindexDocs => cmd_reindex_docs(root),
         Commands::CleanDocs => cmd_clean_docs(root),
         Commands::SearchDocs { query, limit } => cmd_search_docs(root, &query, limit),
         Commands::IndexConfluence {
@@ -1080,7 +1119,16 @@ fn run(command: Commands, root: &Path) -> Result<()> {
             depth,
             sources,
             limit,
-        } => cmd_memory_context(root, &query, file.as_deref(), &depth, &sources, limit),
+            token_budget,
+        } => cmd_memory_context(
+            root,
+            &query,
+            file.as_deref(),
+            &depth,
+            &sources,
+            limit,
+            token_budget,
+        ),
         Commands::ConsolidateMemory { threshold } => cmd_consolidate_memory(root, threshold),
         Commands::PurgeSessions { days } => cmd_purge_sessions(root, days),
         Commands::Pipeline { action } => match action {

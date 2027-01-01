@@ -300,6 +300,27 @@ fn test_extraction_rust_impl_trait_produces_inherits_edge() {
 }
 
 #[test]
+fn typescript_callable_fields_are_indexed_without_scip() {
+    let registry = bundled_registry().unwrap();
+    let source = b"const Mix = (base: any) => class extends base {
+        count = 1;
+        getMatch = async () => this.doFetch('/matches');
+        send = function () { return 1; };
+    };";
+    for ext in [".ts", ".tsx"] {
+        let pack = registry.for_extension(ext).unwrap();
+        let result = infigraph_core::extract::extract_file(&format!("api{ext}"), source, pack)
+            .expect("extract class fields");
+        let names: Vec<_> = result.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(
+            names.contains(&"getMatch") && names.contains(&"send"),
+            "{ext} {names:?}"
+        );
+        assert!(!names.contains(&"count"));
+    }
+}
+
+#[test]
 fn test_extraction_smoke_typescript() {
     let registry = bundled_registry().unwrap();
     let pack = registry.for_extension(".ts").unwrap();
@@ -921,4 +942,80 @@ fn test_extraction_swift_inheritance_produces_edges() {
         "protocol inheritance: {:?}",
         extraction.relations
     );
+}
+
+#[test]
+fn graphql_directive_only_schema_extension_preserves_declarations() {
+    let registry = bundled_registry().unwrap();
+    let pack = registry.for_extension(".graphql").unwrap();
+    let source = br#"extend schema
+@link(url: "example"
+    import: ["@key" "@tag"])
+
+directive @access repeatable on FIELD_DEFINITION
+type User @tag(name: "test") { id: ID! }
+scalar Date
+enum Status { ACTIVE }
+input Lookup { id: ID! }
+"#;
+    let result = infigraph_core::extract::extract_file("x.graphql", source, pack).unwrap();
+    let mut ids: Vec<_> = result.symbols.iter().map(|s| s.id.as_str()).collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            "x.graphql::Date",
+            "x.graphql::Lookup",
+            "x.graphql::Lookup::id",
+            "x.graphql::Status",
+            "x.graphql::Status::ACTIVE",
+            "x.graphql::User",
+            "x.graphql::User::id",
+            "x.graphql::access",
+        ]
+    );
+}
+
+#[test]
+fn graphql_escaped_descriptions_preserve_later_types() {
+    let registry = bundled_registry().unwrap();
+    let pack = registry.for_extension(".graphql").unwrap();
+    let source = br#"type Test {
+  "a \"A,B,C,D,E,F,G,H,I,J,K,L,M,N\""
+  key: [String]
+}
+type EndMarker { done: String }
+"#;
+    let result = infigraph_core::extract::extract_file("x.graphql", source, pack).unwrap();
+    assert_eq!(result.symbols.len(), 4);
+    assert!(result
+        .symbols
+        .iter()
+        .any(|s| s.name == "done" && s.span.start_line == 5));
+}
+
+#[test]
+fn graphql_large_schema_keeps_repeated_fields_scoped() {
+    let registry = bundled_registry().unwrap();
+    let pack = registry.for_extension(".graphql").unwrap();
+    let measure = |count| {
+        let source: String = (0..count)
+            .map(|i| format!("type T{i} {{ id: ID! taxYear: Int }}\n"))
+            .collect();
+        let start = std::time::Instant::now();
+        let result =
+            infigraph_core::extract::extract_file("x.graphql", source.as_bytes(), pack).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(result.symbols.len(), count * 3);
+        assert!(result
+            .symbols
+            .iter()
+            .any(|s| s.id == "x.graphql::T999::taxYear"));
+        assert!(result.statements.is_empty());
+        elapsed
+    };
+    // Allow scheduling noise while catching a quadratic scan over all fields.
+    let small = measure(1000);
+    let large = measure(10000);
+    assert!(large < small * 50, "1k types: {small:?}, 10k: {large:?}");
 }

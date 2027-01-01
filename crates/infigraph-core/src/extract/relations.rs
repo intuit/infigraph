@@ -272,6 +272,21 @@ fn find_enclosing_function(node: Node, source: &[u8]) -> Option<String> {
                 return Some(node_text(name_node, source));
             }
         }
+        // JavaScript function properties are indexed by their public key.
+        if matches!(n.kind(), "function_expression" | "arrow_function") {
+            if let Some(owner) = n.parent() {
+                let key = match owner.kind() {
+                    "pair" => owner.child_by_field_name("key"),
+                    "assignment_expression" => owner
+                        .child_by_field_name("left")
+                        .and_then(|left| left.child_by_field_name("property")),
+                    _ => None,
+                };
+                if let Some(property) = key.filter(|k| k.kind() == "property_identifier") {
+                    return Some(node_text(property, source));
+                }
+            }
+        }
         // C#: a call inside a property accessor body (get/set, or a lambda
         // nested inside one — e.g. `myCmd = new RelayCommand(() => this.Foo())`
         // inside a getter) has no method_declaration/constructor_declaration

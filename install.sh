@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Infigraph installer
-# Usage: curl -fsSL https://raw.githubusercontent.com/intuit/infigraph/main/install.sh | bash
+# Usage: bash install.sh (requires gh for archive verification)
 #
 # Override for GitHub Enterprise:
 #   INFIGRAPH_GH_HOST=github.example.com INFIGRAPH_GH_OWNER=myorg bash install.sh
@@ -46,7 +46,7 @@ else
   BIN_SUFFIX=""
 fi
 
-# For GHE: require gh CLI + auth. For public GitHub: use curl directly (no gh needed).
+# For GHE: require gh CLI + auth. For public GitHub: use curl directly.
 if [[ "$GHE_HOST" != "github.com" ]]; then
   if ! command -v gh &>/dev/null; then
     echo "Error: gh CLI not found. Install it first:"
@@ -61,17 +61,6 @@ if [[ "$GHE_HOST" != "github.com" ]]; then
     exit 1
   fi
 fi
-
-# Stop running MCP instances before replacing binaries.
-# Lock file auto-releases when process exits.
-stop_running_mcp() {
-  if command -v pkill >/dev/null 2>&1; then
-    pkill -f infigraph-mcp 2>/dev/null || true
-  elif command -v taskkill >/dev/null 2>&1; then
-    taskkill /IM infigraph-mcp.exe /F 2>/dev/null || true
-  fi
-  sleep 1
-}
 
 # Rename a running binary out of the way before overwriting.
 # On Unix cp usually works (old inode stays valid), but rename is safer
@@ -93,12 +82,12 @@ cleanup_old_binaries() {
 try_prebuilt() {
   echo "Checking for pre-built binary..."
   local asset_name="infigraph-${TARGET}.${ARCHIVE_EXT}"
-  local download_path="/tmp/${asset_name}"
+  local download_path="${download_dir}/${asset_name}"
 
   # Get latest release tag
   local release_tag
   if [[ "$GHE_HOST" == "github.com" ]]; then
-    # Public GitHub: direct download, no gh CLI needed
+    # Public GitHub: direct download
     local api_response
     if [ -n "${GITHUB_TOKEN:-}" ]; then
       api_response=$(curl -sL -H "Authorization: token ${GITHUB_TOKEN}" "https://api.github.com/repos/${GHE_OWNER}/${GHE_REPO}/releases/latest" 2>/dev/null)
@@ -130,7 +119,7 @@ try_prebuilt() {
   # Download asset
   local dl_ok=false
   if [[ "$GHE_HOST" == "github.com" ]]; then
-    # Public GitHub: direct curl download, no gh CLI needed
+    # Public GitHub: direct curl download
     local url="https://github.com/${GHE_OWNER}/${GHE_REPO}/releases/download/${release_tag}/${asset_name}"
     if curl -fsSL -o "${download_path}" "$url" 2>/dev/null; then
       dl_ok=true
@@ -142,7 +131,7 @@ try_prebuilt() {
     dl_err=$(GH_HOST="${GHE_HOST}" gh release download "${release_tag}" \
       --repo "${GHE_OWNER}/${GHE_REPO}" \
       --pattern "${asset_name}" \
-      --dir /tmp --clobber 2>&1)
+      --dir "$download_dir" --clobber 2>&1)
     if [ $? -eq 0 ]; then
       dl_ok=true
     else
@@ -152,11 +141,13 @@ try_prebuilt() {
   fi
 
   if [ "$dl_ok" = true ]; then
+    GH_HOST="$GHE_HOST" gh attestation verify "$download_path" --repo "$GHE_OWNER/$GHE_REPO" --source-ref "refs/tags/$release_tag" --signer-workflow "$GHE_OWNER/$GHE_REPO/.github/workflows/release.yml" || {
+      echo "Release verification failed. Use an authenticated GitHub CLI and an attested release." >&2
+      exit 1
+    }
 
     mkdir -p "$INSTALL_DIR"
 
-    # Stop running MCP and rename binaries before overwriting
-    stop_running_mcp
     move_running_binary "$INSTALL_DIR/infigraph${BIN_SUFFIX}"
     move_running_binary "$INSTALL_DIR/infigraph-mcp${BIN_SUFFIX}"
 
@@ -168,10 +159,6 @@ try_prebuilt() {
 
     rm -f "${download_path}"
     cleanup_old_binaries
-    # Strip macOS quarantine so Gatekeeper doesn't block unsigned binaries
-    if [ "$OS" = "Darwin" ]; then
-      xattr -dr com.apple.quarantine "$INSTALL_DIR/infigraph" "$INSTALL_DIR/infigraph-mcp" 2>/dev/null || true
-    fi
     echo "Installed pre-built binary to ${INSTALL_DIR}/"
     return 0
   fi
@@ -233,8 +220,6 @@ build_from_source() {
 
   mkdir -p "$INSTALL_DIR"
 
-  # Stop running MCP and rename binaries before overwriting
-  stop_running_mcp
   move_running_binary "$INSTALL_DIR/infigraph${BIN_SUFFIX}"
   move_running_binary "$INSTALL_DIR/infigraph-mcp${BIN_SUFFIX}"
 
@@ -245,71 +230,17 @@ build_from_source() {
 }
 
 # Main flow
-if ! try_prebuilt; then
+if [[ "${INFIGRAPH_BUILD_FROM_SOURCE:-0}" == 1 ]]; then
   build_from_source
-fi
-
-# Ensure install dir is on PATH (Unix only)
-if [[ "$OS_TAG" != "pc-windows-msvc" ]]; then
-  if ! echo "$PATH" | grep -q "$INSTALL_DIR"; then
-    echo ""
-    for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile"; do
-      if [ -f "$rc" ] && ! grep -q "INFIGRAPH" "$rc"; then
-        echo "# Infigraph" >> "$rc"
-        echo "export PATH=\"$INSTALL_DIR:\$PATH\"" >> "$rc"
-        echo "Added PATH entry to $rc"
-        break
-      fi
-    done
-    echo ""
-    echo "Restart your shell or run:"
-    echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
-  fi
-fi
-
-# Write default compression config
-INFIGRAPH_CONFIG="$HOME/.infigraph/config.toml"
-if [ ! -f "$INFIGRAPH_CONFIG" ]; then
-  mkdir -p "$HOME/.infigraph"
-  cat > "$INFIGRAPH_CONFIG" <<'TOML'
-[compression]
-level = "summary"
-TOML
-  echo "Created compression config: ${INFIGRAPH_CONFIG}"
-fi
-
-# Download Kompress ML compression model (~275MB)
-KOMPRESS_DIR="$HOME/.infigraph/models/kompress-small"
-HF_REPO="chopratejas/kompress-small"
-KOMPRESS_FILES="model.onnx model.onnx.data tokenizer.json"
-if [ ! -f "$KOMPRESS_DIR/model.onnx" ] || [ ! -f "$KOMPRESS_DIR/tokenizer.json" ]; then
-  echo ""
-  echo "Downloading Kompress ML model for context compression..."
-  mkdir -p "$KOMPRESS_DIR"
-  for f in $KOMPRESS_FILES; do
-    if [ ! -f "$KOMPRESS_DIR/$f" ]; then
-      echo "  ↓ $f"
-      curl -# -fSL -o "$KOMPRESS_DIR/${f}.tmp" \
-        "https://huggingface.co/${HF_REPO}/resolve/main/${f}" \
-        && mv "$KOMPRESS_DIR/${f}.tmp" "$KOMPRESS_DIR/$f" \
-        || { echo "  ⚠ Failed to download $f (non-fatal, will retry on first use)"; rm -f "$KOMPRESS_DIR/${f}.tmp"; }
-    fi
-  done
-  echo "  ✓ Kompress model ready"
 else
-  echo "Kompress model already installed"
+  download_dir=$(mktemp -d)
+  trap 'rm -f "$download_dir/infigraph-${TARGET}.${ARCHIVE_EXT}"; rmdir "$download_dir"' EXIT
+  try_prebuilt
 fi
-
-# Auto-run infigraph install to register MCP + primary search
-echo ""
-if [ -x "$INSTALL_DIR/infigraph${BIN_SUFFIX}" ]; then
-  echo "Registering as primary search for AI agents..."
-  "$INSTALL_DIR/infigraph${BIN_SUFFIX}" install
-fi
-
-echo ""
+echo "Add $INSTALL_DIR to your PATH if needed."
+echo "Optional MCP setup: infigraph install --agent <name>"
 echo "=============================="
-echo "Infigraph installed!"
+echo "Infigraph installed! Restart existing MCP sessions to load the new version."
 echo "=============================="
 echo ""
 echo "Next steps:"
@@ -319,5 +250,5 @@ echo "  infigraph index --full       # Full reindex from scratch"
 echo "  infigraph search 'query'     # Search indexed code"
 echo ""
 echo "Manage installation:"
-echo "  infigraph update             # Refresh after rebuild"
+echo "  infigraph update             # Verify and install latest release"
 echo "  infigraph uninstall          # Remove all configs"

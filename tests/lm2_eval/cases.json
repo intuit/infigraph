@@ -1,0 +1,569 @@
+{
+  "flask": [
+    {
+      "query": "How does the full request dispatch flow handle errors?",
+      "reference": "full_dispatch_request runs preprocessing and dispatches if needed, sends exceptions to handle_user_exception and finalizes the result.",
+      "target": "src/flask/app.py::full_dispatch_request",
+      "terms": [
+        "full_dispatch_request",
+        "preprocess_request",
+        "dispatch_request",
+        "handle_user_exception",
+        "finalize_request"
+      ]
+    },
+    {
+      "query": "Where are URL rules registered on an application?",
+      "reference": "App.add_url_rule adds a Rule to url_map and records the endpoint to view_functions mapping if supplied.",
+      "target": "src/flask/sansio/app.py::add_url_rule",
+      "terms": [
+        "add_url_rule",
+        "view_functions",
+        "url_map",
+        "endpoint"
+      ]
+    },
+    {
+      "query": "How is a view return value converted into a response?",
+      "reference": "Flask.make_response unpacks optional status and headers, converts compatible return types to response_class and applies overrides.",
+      "target": "src/flask/app.py::make_response",
+      "terms": [
+        "make_response",
+        "response_class",
+        "status",
+        "headers"
+      ]
+    },
+    {
+      "query": "How does Flask open a signed cookie session?",
+      "reference": "open_session gets the signing serializer and loads the cookie with a lifetime. Missing or bad cookies give an empty session.",
+      "target": "src/flask/sessions.py::open_session",
+      "terms": [
+        "open_session",
+        "get_signing_serializer",
+        "session_class",
+        "cookies"
+      ]
+    },
+    {
+      "query": "What happens when handling a user exception?",
+      "reference": "Untrapped HTTP exceptions go through handle_http_exception. Otherwise find the handler and run it or re-raise.",
+      "target": "src/flask/app.py::handle_user_exception",
+      "terms": [
+        "handle_user_exception",
+        "HTTPException",
+        "_find_error_handler",
+        "ensure_sync"
+      ]
+    },
+    {
+      "query": "How does a template get rendered with context?",
+      "reference": "render_template selects a Jinja template and calls _render, which updates the context and renders.",
+      "target": "src/flask/templating.py::render_template",
+      "terms": [
+        "render_template",
+        "_render",
+        "jinja_env",
+        "template_rendered"
+      ]
+    },
+    {
+      "query": "How are configuration values loaded from a Python file?",
+      "reference": "Config.from_pyfile reads and compiles the file into a module, then calls from_object to import uppercase settings.",
+      "target": "src/flask/config.py::from_pyfile",
+      "terms": [
+        "from_pyfile",
+        "compile",
+        "from_object",
+        "root_path"
+      ]
+    },
+    {
+      "query": "How does the WSGI app create a request context?",
+      "reference": "wsgi_app constructs a request context from environ, pushes it before dispatch and pops it in cleanup.",
+      "target": "src/flask/app.py::wsgi_app",
+      "terms": [
+        "wsgi_app",
+        "request_context",
+        "full_dispatch_request",
+        "handle_exception"
+      ]
+    },
+    {
+      "query": "Where does Flask build a URL for an endpoint?",
+      "reference": "Flask.url_for selects a URL adapter, builds with the endpoint and values and handles BuildError through handle_url_build_error.",
+      "target": "src/flask/app.py::url_for",
+      "terms": [
+        "url_for",
+        "url_adapter",
+        "build",
+        "handle_url_build_error"
+      ]
+    },
+    {
+      "query": "How are after request functions run while processing responses?",
+      "reference": "process_response runs request callbacks and reversed blueprint and application after-request handlers before saving the session.",
+      "target": "src/flask/app.py::process_response",
+      "terms": [
+        "process_response",
+        "after_request_funcs",
+        "save_session",
+        "ensure_sync"
+      ]
+    }
+  ],
+  "express": [
+    {
+      "query": "How does Express create an application?",
+      "reference": "createApplication returns a callable delegating to app.handle, mixes in application methods and EventEmitter and calls init.",
+      "target": "lib/express.js::createApplication",
+      "terms": [
+        "createApplication",
+        "EventEmitter",
+        "mixin",
+        "init"
+      ]
+    },
+    {
+      "query": "Where does JSON stringification escape HTML characters?",
+      "reference": "stringify uses JSON.stringify, then optionally replaces the HTML-sensitive <, > and & with Unicode escapes.",
+      "target": "lib/response.js::stringify",
+      "terms": [
+        "stringify",
+        "replacer",
+        "spaces",
+        "escape"
+      ]
+    },
+    {
+      "query": "How are extended query strings parsed?",
+      "reference": "parseExtendedQueryString calls qs.parse on the string with allowPrototypes set to true.",
+      "target": "lib/utils.js::parseExtendedQueryString",
+      "terms": [
+        "parseExtendedQueryString",
+        "qs",
+        "parse",
+        "allowPrototypes"
+      ]
+    },
+    {
+      "query": "How does the ETag generator convert a response body to a buffer?",
+      "reference": "createETagGenerator returns a function using Buffer.from with encoding for non-Buffers and passes the buffer and options to etag.",
+      "target": "lib/utils.js::createETagGenerator",
+      "terms": [
+        "createETagGenerator",
+        "Buffer",
+        "etag",
+        "encoding"
+      ]
+    },
+    {
+      "query": "How are accept parameters and quality values parsed?",
+      "reference": "acceptParams separates the value and semicolon parameters, parses q as quality with default 1 and stores other params.",
+      "target": "lib/utils.js::acceptParams",
+      "terms": [
+        "acceptParams",
+        "quality",
+        "params",
+        "indexOf"
+      ]
+    },
+    {
+      "query": "How are rendering errors caught when rendering a view?",
+      "reference": "tryRender wraps view.render in try/catch and sends thrown errors to the callback.",
+      "target": "lib/application.js::tryRender",
+      "terms": [
+        "tryRender",
+        "render",
+        "callback",
+        "catch"
+      ]
+    },
+    {
+      "query": "How does Express log errors outside the test environment?",
+      "reference": "logerror uses console.error on the error only if the environment is not test.",
+      "target": "lib/application.js::logerror",
+      "terms": [
+        "logerror",
+        "test",
+        "console",
+        "stack"
+      ]
+    },
+    {
+      "query": "How does the file transfer callback handle an aborted request?",
+      "reference": "onaborted sets done, creates a Request aborted error with ECONNABORTED and calls back once.",
+      "target": "lib/response.js::onaborted",
+      "terms": [
+        "onaborted",
+        "ECONNABORTED",
+        "callback",
+        "done"
+      ]
+    },
+    {
+      "query": "How are directories handled during file transfer?",
+      "reference": "ondirectory guards against double completion and calls back with the EISDIR error.",
+      "target": "lib/response.js::ondirectory",
+      "terms": [
+        "ondirectory",
+        "EISDIR",
+        "callback",
+        "done"
+      ]
+    },
+    {
+      "query": "What happens when the response finishes during streaming?",
+      "reference": "onfinish handles ECONNRESET as abort and defers completion with setImmediate, aborting if still streaming and unfinished.",
+      "target": "lib/response.js::onfinish",
+      "terms": [
+        "onfinish",
+        "onaborted",
+        "streaming",
+        "setImmediate"
+      ]
+    }
+  ],
+  "serde-json": [
+    {
+      "query": "How is a JSON integer parsed from bytes?",
+      "reference": "parse_integer reads ASCII digits, rejects extra digits after a leading zero and hands the accumulated number to parse_number or the long path.",
+      "target": "src/de.rs::parse_integer",
+      "terms": [
+        "parse_integer",
+        "parse_number",
+        "peek_or_null",
+        "ParserNumber"
+      ]
+    },
+    {
+      "query": "How are escaped Unicode characters decoded in strings?",
+      "reference": "parse_escape dispatches escapes to the scratch buffer and uses parse_unicode_escape for u escapes, handling surrogate pairs.",
+      "target": "src/read.rs::parse_escape",
+      "terms": [
+        "parse_escape",
+        "parse_unicode_escape",
+        "scratch",
+        "InvalidEscape"
+      ]
+    },
+    {
+      "query": "How does the streaming deserializer track byte offsets?",
+      "reference": "StreamDeserializer tracks consumed bytes in offset. byte_offset returns the stored value for resuming the stream.",
+      "target": "src/de.rs::byte_offset",
+      "terms": [
+        "byte_offset",
+        "offset",
+        "StreamDeserializer",
+        "peek_end_of_value"
+      ]
+    },
+    {
+      "query": "Where does deserialization check for trailing characters?",
+      "reference": "Deserializer.end consumes whitespace and returns TrailingCharacters if non-whitespace input remains.",
+      "target": "src/de.rs::end",
+      "terms": [
+        "TrailingCharacters",
+        "parse_whitespace",
+        "peek_error"
+      ]
+    },
+    {
+      "query": "How does the parser read a decimal exponent?",
+      "reference": "parse_exponent accepts an optional sign and requires digits, accumulates the exponent and combines it with the decimal exponent.",
+      "target": "src/de.rs::parse_exponent",
+      "terms": [
+        "parse_exponent",
+        "exponent",
+        "significand",
+        "InvalidNumber"
+      ]
+    },
+    {
+      "query": "How is a JSON string escaped during serialization?",
+      "reference": "format_escaped_str wraps escaped contents between begin_string and end_string. The contents writer emits fragments and character escapes.",
+      "target": "src/ser.rs::format_escaped_str",
+      "terms": [
+        "format_escaped_str",
+        "write_string_fragment",
+        "write_char_escape",
+        "formatter"
+      ]
+    },
+    {
+      "query": "How is an error classified by category?",
+      "reference": "Error.classify maps ErrorCode variants to Io, Data, Eof or Syntax by kind.",
+      "target": "src/error.rs::classify",
+      "terms": [
+        "classify",
+        "Category",
+        "ErrorCode",
+        "Syntax"
+      ]
+    },
+    {
+      "query": "How is a JSON pointer resolved on a value?",
+      "reference": "pointer handles empty as self, decodes slash-separated tokens with ~1 and ~0, then traverses object keys and array indices.",
+      "target": "src/value/mod.rs::pointer",
+      "terms": [
+        "pointer",
+        "parse_index",
+        "Value",
+        "Object"
+      ]
+    },
+    {
+      "query": "How does a JSON number convert to a floating point value?",
+      "reference": "as_f64 casts positive and negative integers, returns stored floats and supports parsing a finite value with arbitrary precision.",
+      "target": "src/number.rs::as_f64",
+      "terms": [
+        "as_f64",
+        "PosInt",
+        "NegInt",
+        "Float"
+      ]
+    },
+    {
+      "query": "How is a deserializer created from a byte slice?",
+      "reference": "Deserializer.from_slice wraps bytes in SliceRead.new and calls Deserializer.new.",
+      "target": "src/de.rs::from_slice",
+      "terms": [
+        "from_slice",
+        "SliceRead",
+        "Deserializer",
+        "new"
+      ]
+    }
+  ],
+  "infigraph": [
+    {
+      "query": "How does symbol resolution handle ambiguous matches?",
+      "reference": "resolve_pairs uses scope and candidate uniqueness to break ties. Unresolved ambiguous overloads or bare names are skipped rather than linked arbitrarily.",
+      "target": "",
+      "terms": [
+        "resolve_with_map",
+        "best_candidate",
+        "resolve",
+        "tie_break",
+        "Resolution"
+      ]
+    },
+    {
+      "query": "What changed in session persistence recently?",
+      "reference": "Distinguish session files and access updates from dedup state persisted every five calls. Avoid claiming a dated change without evidence.",
+      "target": "",
+      "terms": [
+        "SessionStore",
+        "SessionData",
+        "save",
+        "load",
+        "session_store"
+      ]
+    },
+    {
+      "query": "How does the grammar plugin system load ANTLR grammars?",
+      "reference": "Grammar plugin registration discovers configs and loads the specified grammar through the ANTLR plugin machinery.",
+      "target": "",
+      "terms": [
+        "GrammarPlugin",
+        "plugin",
+        "antlr",
+        "grammar",
+        "extract"
+      ]
+    },
+    {
+      "query": "What security scanning patterns exist?",
+      "reference": "Describe actual security rule types or concrete checks and the scan that applies them, rather than inventing new rules.",
+      "target": "",
+      "terms": [
+        "taint",
+        "security",
+        "injection",
+        "detect_taint",
+        "detect_security"
+      ]
+    },
+    {
+      "query": "How are embeddings stored and searched?",
+      "reference": "Embeddings are saved and loaded from disk and searched by vector similarity. Hybrid ranking also incorporates BM25.",
+      "target": "",
+      "terms": [
+        "embed",
+        "cosine_similarity",
+        "load_embeddings",
+        "save_embeddings",
+        "BM25"
+      ]
+    },
+    {
+      "query": "What decisions were made about Windows CI?",
+      "reference": "The session records clearing cached lbug build output on prebuilt platforms after cache restore while keeping the Linux source build cache. Do not invent Windows-specific decisions.",
+      "target": "",
+      "terms": [
+        "Windows",
+        "CI",
+        "windows",
+        "runner"
+      ]
+    },
+    {
+      "query": "How does structured ingestion work with Kuzu?",
+      "reference": "Structured ingestion maps rows and schema to graph tables with typed values and creates or populates nodes through the backend.",
+      "target": "",
+      "terms": [
+        "ingest",
+        "structured",
+        "schema",
+        "kuzu",
+        "node_table"
+      ]
+    },
+    {
+      "query": "What's the call chain from MCP tool dispatch to graph query?",
+      "reference": "dispatch_tool routes the query_graph name to tool_query_graph, which executes the query through the graph backend.",
+      "target": "",
+      "terms": [
+        "dispatch_tool",
+        "GraphQuery",
+        "tool_",
+        "MCP_TOOL_NAMES"
+      ]
+    },
+    {
+      "query": "How does the skeleton tool compute complexity?",
+      "reference": "Skeleton reads indexed complexity and related metrics, then formats them. Distinguish retrieval from computing the metric during extraction.",
+      "target": "",
+      "terms": [
+        "skeleton",
+        "complexity",
+        "cyclomatic",
+        "fan_in"
+      ]
+    },
+    {
+      "query": "What's the architecture of the search module?",
+      "reference": "The search module combines lexical BM25 and embedding similarity, computes raw scores and merges them into ranked results.",
+      "target": "",
+      "terms": [
+        "BM25Index",
+        "compute_raw_scores",
+        "combine_scores",
+        "hybrid",
+        "search"
+      ]
+    }
+  ],
+  "chi": [
+    {
+      "query": "How does the router serve HTTP requests with a pooled context?",
+      "reference": "ServeHTTP reuses an existing routing context or takes one from the pool, resets it, attaches it, calls the handler and returns it to the pool.",
+      "target": "mux.go::ServeHTTP",
+      "terms": [
+        "ServeHTTP",
+        "pool",
+        "RouteContext",
+        "WithContext"
+      ]
+    },
+    {
+      "query": "Where is an HTTP method registered in the route tree?",
+      "reference": "RegisterMethod uppercases and deduplicates names, assigns a method bit and updates forward and reverse maps.",
+      "target": "tree.go::RegisterMethod",
+      "terms": [
+        "RegisterMethod",
+        "methodMap",
+        "reverseMethodMap",
+        "mALL"
+      ]
+    },
+    {
+      "query": "How are request paths dispatched to route handlers?",
+      "reference": "routeHTTP selects a route path and method, looks up FindRoute, calls ServeHTTP or handles missing and disallowed routes.",
+      "target": "mux.go::routeHTTP",
+      "terms": [
+        "routeHTTP",
+        "FindRoute",
+        "RoutePath",
+        "ServeHTTP"
+      ]
+    },
+    {
+      "query": "How does Chi mount a subrouter?",
+      "reference": "Mount registers a wildcard or stub handler, computes the remaining path and delegates the request to the child router.",
+      "target": "mux.go::Mount",
+      "terms": [
+        "Mount",
+        "subroutes",
+        "nextRoutePath",
+        "handler"
+      ]
+    },
+    {
+      "query": "Where are URL parameters retrieved by key?",
+      "reference": "URLParam delegates to URLParamFromCtx and looks up the key on the routing context, returning an empty string if absent.",
+      "target": "context.go::URLParam",
+      "terms": [
+        "URLParam",
+        "RouteContext",
+        "URLParams",
+        "Values"
+      ]
+    },
+    {
+      "query": "How is a new compressor configured for content types?",
+      "reference": "NewCompressor builds normalized allowed types or defaults and registers encoders with the compression level.",
+      "target": "middleware/compress.go::NewCompressor",
+      "terms": [
+        "NewCompressor",
+        "SetEncoder",
+        "defaultCompressibleContentTypes",
+        "level"
+      ]
+    },
+    {
+      "query": "How does the compressor select an encoder for a response?",
+      "reference": "selectEncoder matches Accept-Encoding in precedence order and uses an available pooled or regular encoder, returning nil and an empty encoding when none matches.",
+      "target": "middleware/compress.go::selectEncoder",
+      "terms": [
+        "selectEncoder",
+        "matchAcceptEncoding",
+        "encoding",
+        "writer"
+      ]
+    },
+    {
+      "query": "How are parameter keys extracted from a route pattern?",
+      "reference": "patParamKeys walks segments through patNextSegment, collects named keys and panics on duplicates.",
+      "target": "tree.go::patParamKeys",
+      "terms": [
+        "patParamKeys",
+        "patNextSegment",
+        "pattern",
+        "key"
+      ]
+    },
+    {
+      "query": "How is the longest common prefix calculated?",
+      "reference": "longestPrefix compares bytes until the first mismatch or the shorter length, returning the matched length.",
+      "target": "tree.go::longestPrefix",
+      "terms": [
+        "longestPrefix",
+        "k1",
+        "k2",
+        "len"
+      ]
+    },
+    {
+      "query": "Where is a request ID generated in middleware?",
+      "reference": "RequestID reads the request ID header or generates a prefix plus incrementing ID and stores it in the request context.",
+      "target": "middleware/request_id.go::RequestID",
+      "terms": [
+        "RequestID",
+        "RequestIDHeader",
+        "WithValue",
+        "requestIDKey"
+      ]
+    }
+  ]
+}

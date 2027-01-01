@@ -78,3 +78,12 @@
   arguments: (argument_list
     (string) @route.path)
   (#match? @route.method "^(path|re_path|url)$")) @route.def
+
+; HTTP endpoints registered directly within an application factory.
+(function_definition
+  body: (block
+    (decorated_definition
+      (decorator) @func.decorator
+      (#match? @func.decorator "^@[A-Za-z_][A-Za-z_0-9]*[.](get|post|put|patch|delete|head|options)[(]")
+      definition: (function_definition
+        name: (identifier) @func.name) @func.def)))

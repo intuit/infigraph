@@ -7,6 +7,9 @@ const VERSION: u32 = 3;
 /// Write/update project-level `.claude/CLAUDE.md` with infigraph instructions.
 /// Uses sentinel markers for idempotent managed-block replacement.
 pub fn ensure_project_claude_md(project_root: &Path) -> Result<()> {
+    if std::env::var("INFIGRAPH_PROJECT_INSTRUCTIONS").as_deref() != Ok("1") {
+        return Ok(());
+    }
     let claude_dir = project_root.join(".claude");
     let claude_md = claude_dir.join("CLAUDE.md");
     let begin_marker = format!("<!-- BEGIN INFIGRAPH v{} -->", VERSION);
@@ -75,7 +78,7 @@ Infigraph compresses its own tool output to save context, and nothing needs to b
 
     std::fs::create_dir_all(&claude_dir)?;
     std::fs::write(&claude_md, new_content)?;
-    println!("  Updated project CLAUDE.md ({})", claude_md.display());
+    eprintln!("  Updated project CLAUDE.md ({})", claude_md.display());
     Ok(())
 }
 

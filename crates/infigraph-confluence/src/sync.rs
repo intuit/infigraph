@@ -2,16 +2,18 @@ use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use sha2::{Digest, Sha256};
+use infigraph_docs::MarkdownPages;
 
 use infigraph_docs::backend::DocBackend;
-use infigraph_docs::chunk::{chunk_document, Chunk, ChunkStrategy};
-use infigraph_docs::extract::{DocFormat, ExtractedDoc};
+use infigraph_docs::chunk::Chunk;
+use infigraph_docs::extract::ExtractedDoc;
 
 use crate::client::{ConfluenceClient, ConfluencePage};
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct SyncCursor {
+    #[serde(default)]
+    pub extraction: String,
     pub last_synced: String,
     pub source_id: String,
     pub space_key: String,
@@ -101,27 +103,43 @@ impl ConfluenceSync {
         page_ids: Option<&[String]>,
         crawl: &CrawlOptions,
     ) -> Result<SyncResult> {
+        let prefix = infigraph_docs::document_prefix(root)?;
+        // Changing from a global to a scoped source forces a full, authenticated
+        // refresh. A global row cannot establish ownership of the page.
+        let source_id = format!("{prefix}{}", self.source_id);
         let cursor_path = root.join(".infigraph").join("confluence_sync.json");
-        let cursor = load_cursor(&cursor_path);
+        let pipeline = MarkdownPages::new()?;
+        let extraction = pipeline.fingerprint();
+        let cursor = load_cursor(&cursor_path).filter(|c| {
+            c.source_id == source_id
+                && c.base_url == self.client.base_url()
+                && c.extraction == extraction
+        });
+        let started = chrono::Utc::now().to_rfc3339();
 
         store.upsert_source(
-            &self.source_id,
+            &source_id,
             "confluence",
             self.client.base_url(),
             &self.space_key,
         )?;
 
+        let cursor = if cursor.is_some() && store.get_docs_by_source(&source_id)?.is_empty() {
+            None
+        } else {
+            cursor
+        };
         let seed_pages = self.fetch_pages(page_ids, cursor.as_ref())?;
 
         let (all_pages, link_map) = if crawl.follow_links {
-            self.crawl_links(&seed_pages, crawl)?
+            self.crawl_links(&seed_pages, crawl, &prefix)?
         } else {
             let link_map: Vec<(String, Vec<PageLink>)> = Vec::new();
             (seed_pages, link_map)
         };
 
         let fetched = all_pages.len();
-        let (docs, all_chunks, page_links) = self.convert_pages(&all_pages);
+        let (docs, all_chunks, page_links) = self.convert_pages(&all_pages, &pipeline, &prefix)?;
         let indexed = docs.len();
         let chunks_created = all_chunks.len();
 
@@ -131,14 +149,14 @@ impl ConfluenceSync {
             store.upsert_docs(&doc_refs, &chunk_refs)?;
 
             for doc in &docs {
-                store.link_doc_to_source(&doc.file, &self.source_id)?;
+                store.link_doc_to_source(&doc.file, &source_id)?;
             }
         }
 
         if !all_chunks.is_empty() {
             let chunk_refs: Vec<&Chunk> = all_chunks.iter().collect();
             let changed_files: Vec<&str> = docs.iter().map(|d| d.file.as_str()).collect();
-            infigraph_docs::embed::update_doc_embeddings(store, root, &chunk_refs, &changed_files)?;
+            infigraph_docs::update_index_embeddings(store, root, &chunk_refs, &changed_files)?;
         }
 
         // Create LINKS_TO edges
@@ -146,6 +164,7 @@ impl ConfluenceSync {
         let all_link_data: Vec<(String, Vec<PageLink>)> =
             page_links.into_iter().chain(link_map).collect();
 
+        let all_doc_hashes = store.get_doc_hashes().unwrap_or_default();
         let indexed_ids: HashSet<&str> = docs.iter().map(|d| d.file.as_str()).collect();
 
         for (from_file_id, links) in &all_link_data {
@@ -155,8 +174,8 @@ impl ConfluenceSync {
             store.delete_links_from(from_file_id)?;
             for link in links {
                 if let Some(ref pid) = link.page_id {
-                    let to_file_id = format!("confluence://{}/{}", self.space_key, pid);
-                    if indexed_ids.contains(to_file_id.as_str()) {
+                    let to_file_id = format!("{prefix}confluence://{}/{}", self.space_key, pid);
+                    if all_doc_hashes.contains_key(&to_file_id) {
                         store.create_link(from_file_id, &to_file_id, &link.url, &link.link_type)?;
                         links_created += 1;
                     }
@@ -165,10 +184,13 @@ impl ConfluenceSync {
         }
 
         // Cross-link: confluence pages → local docs
-        let all_doc_hashes = store.get_doc_hashes().unwrap_or_default();
-        let all_doc_ids: Vec<&str> = all_doc_hashes.keys().map(|s| s.as_str()).collect();
+        let all_doc_ids: Vec<&str> = all_doc_hashes
+            .keys()
+            .filter(|id| id.starts_with(&prefix))
+            .map(|s| s.as_str())
+            .collect();
         for (from_file_id, links) in &all_link_data {
-            if !from_file_id.starts_with("confluence://") {
+            if !indexed_ids.contains(from_file_id.as_str()) {
                 continue;
             }
             for link in links {
@@ -186,23 +208,22 @@ impl ConfluenceSync {
             }
         }
 
-        let deleted = self.remove_deleted_pages(store, page_ids)?;
+        let deleted = self.remove_deleted_pages(store, page_ids, &prefix)?;
 
-        let remote_ids: Vec<String> = all_pages.iter().map(|p| p.id.clone()).collect();
-        save_cursor(
-            &cursor_path,
-            &SyncCursor {
-                last_synced: chrono::Utc::now().to_rfc3339(),
-                source_id: self.source_id.clone(),
-                space_key: self.space_key.clone(),
-                base_url: self.client.base_url().to_string(),
-                page_ids: if let Some(ids) = page_ids {
-                    ids.to_vec()
-                } else {
-                    remote_ids
+        // A targeted fetch cannot advance the high-water mark for the whole space.
+        if page_ids.is_none() {
+            save_cursor(
+                &cursor_path,
+                &SyncCursor {
+                    extraction,
+                    last_synced: started,
+                    source_id,
+                    space_key: self.space_key.clone(),
+                    base_url: self.client.base_url().to_string(),
+                    page_ids: all_pages.iter().map(|p| p.id.clone()).collect(),
                 },
-            },
-        )?;
+            )?;
+        }
 
         Ok(SyncResult {
             pages_fetched: fetched,
@@ -218,6 +239,7 @@ impl ConfluenceSync {
         &self,
         seed_pages: &[ConfluencePage],
         crawl: &CrawlOptions,
+        prefix: &str,
     ) -> Result<(Vec<ConfluencePage>, Vec<(String, Vec<PageLink>)>)> {
         let mut visited: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
@@ -253,7 +275,7 @@ impl ConfluenceSync {
 
             let Some(page) = page else { continue };
             let parsed = parse_confluence_html(&page);
-            let file_id = format!("confluence://{}/{}", self.space_key, page.id);
+            let file_id = format!("{prefix}confluence://{}/{}", self.space_key, page.id);
             all_links.push((file_id, parsed.links.clone()));
 
             if depth >= crawl.follow_depth {
@@ -295,12 +317,9 @@ impl ConfluenceSync {
         }
 
         if let Some(c) = cursor {
-            let pages =
-                self.client
-                    .get_pages_modified_since(&self.space_key, &c.last_synced, 1000)?;
-            if !pages.is_empty() {
-                return Ok(pages);
-            }
+            return self
+                .client
+                .get_pages_modified_since(&self.space_key, &c.last_synced, 1000);
         }
 
         self.client.get_pages_in_space(&self.space_key, 1000)
@@ -310,7 +329,9 @@ impl ConfluenceSync {
     fn convert_pages(
         &self,
         pages: &[ConfluencePage],
-    ) -> (Vec<ExtractedDoc>, Vec<Chunk>, Vec<(String, Vec<PageLink>)>) {
+        pipeline: &MarkdownPages,
+        prefix: &str,
+    ) -> Result<(Vec<ExtractedDoc>, Vec<Chunk>, Vec<(String, Vec<PageLink>)>)> {
         let mut docs = Vec::new();
         let mut all_chunks = Vec::new();
         let mut page_links = Vec::new();
@@ -321,35 +342,21 @@ impl ConfluenceSync {
                 continue;
             }
 
-            let file_id = format!("confluence://{}/{}", self.space_key, page.id);
-            let hash = {
-                let mut h = Sha256::new();
-                h.update(parsed.content.as_bytes());
-                format!("{:x}", h.finalize())
-            };
-
-            let doc = ExtractedDoc {
-                file: file_id.clone(),
-                title: Some(page.title.clone()),
-                content_hash: hash.clone(),
-                format: DocFormat::Markdown,
-                text: parsed.content,
-                page_count: Some(1),
-            };
-
-            let chunks = chunk_document(&doc, &file_id, &hash, ChunkStrategy::HeadingBounded);
+            let file_id = format!("{prefix}confluence://{}/{}", self.space_key, page.id);
+            let (doc, chunks) = pipeline.prepare(file_id.clone(), &page.title, &parsed.content)?;
             all_chunks.extend(chunks);
             page_links.push((file_id, parsed.links));
             docs.push(doc);
         }
 
-        (docs, all_chunks, page_links)
+        Ok((docs, all_chunks, page_links))
     }
 
     fn remove_deleted_pages(
         &self,
         store: &dyn DocBackend,
         page_ids: Option<&[String]>,
+        prefix: &str,
     ) -> Result<usize> {
         if page_ids.is_some() {
             return Ok(0);
@@ -358,11 +365,12 @@ impl ConfluenceSync {
         let remote_ids = self.client.get_all_page_ids_in_space(&self.space_key)?;
         let remote_set: HashSet<String> = remote_ids.into_iter().collect();
 
-        let existing_docs = store.get_docs_by_source(&self.source_id)?;
+        let existing_docs = store.get_docs_by_source(&format!("{prefix}{}", self.source_id))?;
         let mut to_delete = Vec::new();
 
         for doc_id in &existing_docs {
-            if let Some(page_id) = doc_id.strip_prefix(&format!("confluence://{}/", self.space_key))
+            if let Some(page_id) =
+                doc_id.strip_prefix(&format!("{prefix}confluence://{}/", self.space_key))
             {
                 if !remote_set.contains(page_id) {
                     to_delete.push(doc_id.as_str());
@@ -1081,6 +1089,27 @@ pub(crate) fn extract_doc_path_from_url(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_pages_keep_matching_chunk_and_link_ids() -> Result<()> {
+        let sync = ConfluenceSync::new(ConfluenceClient::new("http://localhost", "test"), "OPS");
+        let page: ConfluencePage = serde_json::from_value(serde_json::json!({
+            "id":"42", "type":"page", "status":"current", "title":"Cache instructions",
+            "version":{"number":1},
+            "body":{"view":{"value":"<p>Refresh cached data only after the pending write has completed successfully.</p>","representation":"view"}}
+        }))?;
+        let pipeline = MarkdownPages::new()?;
+        for prefix in ["", "team/one/", "team/two/"] {
+            let (docs, chunks, links) =
+                sync.convert_pages(std::slice::from_ref(&page), &pipeline, prefix)?;
+            let id = format!("{prefix}confluence://OPS/42");
+            assert_eq!(docs[0].file, id);
+            assert_eq!(links[0].0, id);
+            assert_eq!(chunks[0].doc_file, id);
+            assert!(chunks[0].id.starts_with(&format!("{id}::")));
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_extract_doc_path_github() {
