@@ -340,7 +340,9 @@ fn find_parent_class(node: Node, source: &[u8]) -> Option<String> {
     // failure mode the C++-specific class_specifier/struct_specifier fix
     // addressed, just never generalized to the rest of these languages.
     const CLASS_KINDS: &[&str] = &[
-        "class_definition",  // Python
+        "class_definition",  // Python, Mojo
+        "struct_definition", // Mojo
+        "trait_definition",  // Mojo
         "class_declaration", // Java, TS, JS, C#, Kotlin, Swift
         "class",             // Ruby
         "class_specifier",   // C/C++

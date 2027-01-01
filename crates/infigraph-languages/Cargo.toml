@@ -72,6 +72,7 @@ tree-sitter-clojure-orchard = "0.2"
 tree-sitter-cuda = "0.21"
 tree-sitter-pascal = "0.10.2"
 tree-sitter-vb6 = { path = "../tree-sitter-vb6", version = "0.0.2" }
+tree-sitter-mojo = { path = "../tree-sitter-mojo", version = "0.25.0" }
 
 [dev-dependencies]
 tempfile = "3"

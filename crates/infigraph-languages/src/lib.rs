@@ -186,6 +186,10 @@ const PASCAL_RELATIONS: &str = include_str!("../languages/pascal/relations.scm")
 const VB6_ENTITIES: &str = include_str!("../languages/vb6/entities.scm");
 const VB6_RELATIONS: &str = include_str!("../languages/vb6/relations.scm");
 
+const MOJO_ENTITIES: &str = include_str!("../languages/mojo/entities.scm");
+const MOJO_RELATIONS: &str = include_str!("../languages/mojo/relations.scm");
+const MOJO_INHERIT_DECOMPOSE: &str = include_str!("../languages/mojo/inherit_decompose.scm");
+
 /// Create a registry with all bundled language packs.
 pub fn bundled_registry() -> Result<LanguageRegistry> {
     let mut registry = LanguageRegistry::new();
@@ -432,6 +436,10 @@ pub fn bundled_registry() -> Result<LanguageRegistry> {
     match vb6_pack() {
         Ok(pack) => registry.register(pack),
         Err(e) => eprintln!("warning: failed to load VB6 language pack: {e}"),
+    }
+    match mojo_pack() {
+        Ok(pack) => registry.register(pack),
+        Err(e) => eprintln!("warning: failed to load Mojo language pack: {e}"),
     }
 
     Ok(registry)
@@ -1064,6 +1072,22 @@ fn pascal_pack() -> Result<LanguagePack> {
         PASCAL_ENTITIES,
         PASCAL_RELATIONS,
     )
+}
+
+fn mojo_pack() -> Result<LanguagePack> {
+    let grammar = tree_sitter_mojo::language();
+    LanguagePack::new_with_custom_edges(
+        "mojo",
+        vec![".mojo"],
+        grammar,
+        MOJO_ENTITIES,
+        MOJO_RELATIONS,
+        vec![CustomEdgeDef {
+            name: "DECORATED_BY".to_string(),
+            capture: "decorates".to_string(),
+        }],
+    )?
+    .with_inherit_decompose(MOJO_INHERIT_DECOMPOSE)
 }
 
 fn vb6_pack() -> Result<LanguagePack> {

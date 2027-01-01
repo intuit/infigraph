@@ -353,7 +353,9 @@ fn find_enclosing_function(node: Node, source: &[u8]) -> Option<String> {
 /// Walk up the AST to find the enclosing class/struct/impl and return its name.
 fn find_enclosing_class(node: Node, source: &[u8]) -> Option<String> {
     let class_kinds = [
-        "class_definition",  // Python
+        "class_definition",  // Python, Mojo
+        "struct_definition", // Mojo
+        "trait_definition",  // Mojo
         "class_declaration", // Java, TS, JS, C#, Kotlin, Swift
         "class",             // Ruby
         "class_specifier",   // C/C++

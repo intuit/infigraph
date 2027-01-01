@@ -8,7 +8,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.70%2B-orange)](https://www.rust-lang.org/)
 [![GitHub Release](https://img.shields.io/github/v/release/intuit/infigraph?sort=semver)](https://github.com/intuit/infigraph/releases)
 
-**AST-powered code intelligence engine.** Indexes codebases into a persistent knowledge graph with full Cypher queries, hybrid semantic search, cross-file call resolution, and **62 programming languages**.
+**AST-powered code intelligence engine.** Indexes codebases into a persistent knowledge graph with full Cypher queries, hybrid semantic search, cross-file call resolution, and **63 programming languages**.
 
 Built in Rust. Zero LLM dependency. Runs locally. No API keys. No network calls.
 
@@ -30,7 +30,7 @@ Built in Rust. Zero LLM dependency. Runs locally. No API keys. No network calls.
 - [Usage Examples](#usage-examples) — CLI commands, Web UI, tasks
 - [Context Compression](#context-compression) — Levels, config, and optional kompress
 - [Features & Architecture](#features--architecture) — Full capabilities list
-- [Supported Languages (62)](#supported-languages-62) — All 62 languages
+- [Supported Languages (63)](#supported-languages-62) — All 63 languages
 - [Contributing](#contributing) — Build from source, add languages, contribute
 - [License](#license)
 
@@ -68,7 +68,7 @@ The market has two categories of solutions — neither solves this:
 |---------|-------------|------------|-----------|
 | **Local-first operation** | ❌ | ✅ | ✅ |
 | **Persistent knowledge graph** | ❌ | ❌ | ✅ |
-| **62 language support** | ❌ | ❌ | ✅ |
+| **63 language support** | ❌ | ❌ | ✅ |
 | **AI agent integration** (MCP) | Limited | ❌ | ✅ |
 | **Offline operation** | ❌ | ✅ | ✅ |
 | **No external APIs** | ❌ | ✅ | ✅ |
@@ -84,7 +84,7 @@ The market has two categories of solutions — neither solves this:
 Infigraph builds a **persistent knowledge graph** of your codebase before the agent runs. Structural questions that would cost hundreds of tokens to answer with raw file reads now resolve in milliseconds:
 
 ```
-Source Code (62 languages)
+Source Code (63 languages)
     ↓
 Infigraph Index (one-time, < 1min for most projects)
     ↓
@@ -101,7 +101,7 @@ Examples:
 ---
 
 ## Key Highlights
-- **62 Languages:** Tree-sitter parsing for 62 languages + ANTLR grammar plugins for custom DSLs. Zero config.
+- **63 Languages:** Tree-sitter parsing for 62 languages + ANTLR grammar plugins for custom DSLs. Zero config.
 - **Graph Database:** Full Cypher queries on your codebase — WITH, OPTIONAL MATCH, variable-length paths.
 - **Semantic Search:** BM25 + Model2Vec hybrid search. Finds "retry logic" even if the function isn't named retry.
 - **SCIP Integration:** Auto-downloads compiler-grade indexers (TypeScript, Python, Java, Go, Rust, C#, Ruby, Scala). Falls back to lsp-to-scip bridge for 14+ more languages.
@@ -763,7 +763,7 @@ For the graph explorer UI separately: `infigraph-mcp --ui --port=9749` (see [Web
 ## Features
 
 ### Core
-- **62 languages** — see full list below
+- **63 languages** — see full list below
 - **LadybugDB graph database** — columnar embedded graph DB (Kuzu successor), full Cypher including WITH, OPTIONAL MATCH, variable-length paths, mutations
 - **Hybrid search** — BM25 text ranking + Model2Vec neural embeddings (bundled, no network) with tunable alpha
 - **HNSW vector index** — approximate nearest neighbor search for fast similarity queries at scale (~2ms for 500K symbols)
@@ -978,11 +978,11 @@ infigraph scip-import --index index.scip
 - **Web UI** at localhost:9749 with graph explorer, search, route map, multi-repo groups, contracts
 - **Export** — Neo4j Cypher, GraphML, JSON
 
-## Supported Languages (62)
+## Supported Languages (63)
 
 | Category | Languages |
 |----------|-----------|
-| **Systems** | Rust, C, C++, Zig, CUDA, Verilog, Assembly |
+| **Systems** | Rust, C, C++, Zig, CUDA, Verilog, Assembly, Mojo |
 | **JVM** | Java, Kotlin, Scala, Groovy, Clojure |
 | **Web** | JavaScript, TypeScript, TSX, PHP, HTML, CSS, GraphQL |
 | **Python** | Python (+ Django, Flask, FastAPI route detection) |
@@ -1302,7 +1302,7 @@ See [docs/README.md](docs/README.md) for detailed documentation setup instructio
 
 ### Technical Deep Dives
 
-- **[Code Parsing](docs/CODE-PARSING.md)** — How source code is parsed, symbols extracted, relationships mapped, and the graph built. Covers tree-sitter parsing, the grammar plugin system, all 62 languages, edge types, Kùzu storage, incremental indexing, embeddings, search, watch mode, route/contract extraction, and multi-repo groups.
+- **[Code Parsing](docs/CODE-PARSING.md)** — How source code is parsed, symbols extracted, relationships mapped, and the graph built. Covers tree-sitter parsing, the grammar plugin system, all 63 languages, edge types, Kùzu storage, incremental indexing, embeddings, search, watch mode, route/contract extraction, and multi-repo groups.
 - **[Document Indexing](docs/DOCUMENT-INDEXING.md)** — How documents are discovered, extracted, chunked, linked, and searched. Covers all supported formats (Markdown, PDF, DOCX, PPTX, XLSX, HTML, RTF, XML), BFS crawling, link classification, cross-repo document linking, DocStore schema, hybrid search, and watch mode.
 - **[Context Compression](docs/CONTEXT-COMPRESSION.md)** — How tool outputs are compressed (70–90% token savings): levels, config/`INFIGRAPH_*` env vars, optional kompress, session dedup, budget-aware `auto`, quality monitoring. Quick how-to also in [Context Compression](#context-compression) above.
 

@@ -30,7 +30,7 @@ The practical effect: AI agents answer structural questions precisely without co
 ## 2. How It Works — End to End
 
 ```
-Source Files (any of 62 languages)
+Source Files (any of 63 languages)
         |
         | SHA-256 hash check (skip unchanged files)
         v
@@ -224,7 +224,7 @@ cd /your/project
 infigraph index
 ```
 
-All supported file types across all directories are indexed into one graph. With 62 supported languages, a monorepo with TypeScript frontend, Python backend, and HCL infrastructure config is indexed in a single pass — each component into the same graph. Cross-language call edges are not created (see Limitations), but all symbols, routes, and structural relationships within each language are fully connected.
+All supported file types across all directories are indexed into one graph. With 63 supported languages, a monorepo with TypeScript frontend, Python backend, and HCL infrastructure config is indexed in a single pass — each component into the same graph. Cross-language call edges are not created (see Limitations), but all symbols, routes, and structural relationships within each language are fully connected.
 
 ### Multi-component monorepo
 

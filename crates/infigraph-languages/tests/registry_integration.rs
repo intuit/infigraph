@@ -55,6 +55,7 @@ fn test_registry_extension_lookup() {
         (".bas", "vb6"),
         (".cls", "vb6"),
         (".tsx", "tsx"),
+        (".mojo", "mojo"),
     ];
 
     let mut failures = Vec::new();
@@ -125,6 +126,54 @@ fn test_extraction_smoke_python() {
             .iter()
             .any(|r| r.target_id.contains("greet")),
         "should have call to greet"
+    );
+}
+
+#[test]
+fn test_extraction_smoke_mojo() {
+    use infigraph_core::model::RelationKind;
+
+    let registry = bundled_registry().unwrap();
+    let pack = registry.for_extension(".mojo").unwrap();
+    assert_eq!(pack.name, "mojo");
+
+    let source = b"from collections import List\n\ntrait Drawable:\n    fn draw(self): ...\n\ncomptime PI = 3.14\n\nalias Point2D = Point\n\nstruct Point(Drawable):\n    var x: Int\n    var y: Int\n\n    fn __init__(mut self, x: Int, y: Int):\n        self.x = x\n        self.y = y\n\n    fn norm(self) -> Int:\n        return self.x * self.x + self.y * self.y\n\nfn greet(name: String) -> String:\n    return String(\"Hello \") + name\n\ndef main() raises:\n    var p = Point(3, 4)\n    print(greet(\"world\"))\n    _ = p.norm()\n";
+    let extraction =
+        infigraph_core::extract::extract_file("test.mojo", source, pack)
+            .expect("extraction should succeed");
+
+    let names: Vec<&str> = extraction.symbols.iter().map(|s| s.name.as_str()).collect();
+    for expected in ["Drawable", "PI", "Point2D", "Point", "__init__", "norm", "greet", "main"] {
+        assert!(names.contains(&expected), "should extract {expected}: {names:?}");
+    }
+    // Methods are scoped under their struct (`file::Point::norm`).
+    assert!(
+        extraction.symbols.iter().any(|s| s.id.contains("Point::norm")),
+        "norm should be struct-scoped, got: {:?}",
+        extraction.symbols.iter().map(|s| s.id.clone()).collect::<Vec<_>>()
+    );
+
+    assert!(
+        extraction.relations.iter().any(|r| r.kind == RelationKind::Imports
+            && r.target_id.contains("collections")),
+        "should have import relation, got: {:?}",
+        extraction.relations
+    );
+    assert!(
+        extraction
+            .relations
+            .iter()
+            .any(|r| matches!(&r.kind, RelationKind::Inherits) && r.target_id.contains("Drawable")),
+        "struct Point should inherit trait Drawable, got: {:?}",
+        extraction.relations
+    );
+    assert!(
+        extraction.relations.iter().any(|r| r.target_id.contains("greet")),
+        "should have call to greet"
+    );
+    assert!(
+        extraction.relations.iter().any(|r| r.target_id.contains("norm")),
+        "should have call to norm"
     );
 }
 
