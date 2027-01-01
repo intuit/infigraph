@@ -583,6 +583,11 @@ impl DocIndex {
 pub struct MarkdownPages(pdf::Pipeline);
 
 impl MarkdownPages {
+    /// Parse Markdown directly without starting an external conversion worker.
+    pub fn native() -> Self {
+        Self(pdf::Pipeline::native())
+    }
+
     pub fn new() -> Result<Self> {
         Ok(Self(pdf::Pipeline::new()?))
     }

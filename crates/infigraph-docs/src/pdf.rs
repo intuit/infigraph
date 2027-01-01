@@ -20,6 +20,14 @@ pub(crate) struct Pipeline {
 }
 
 impl Pipeline {
+    pub fn native() -> Self {
+        Self {
+            mode: "native".into(),
+            revision: String::new(),
+            worker: Mutex::new(None),
+        }
+    }
+
     pub fn new() -> Result<Self> {
         let mode = std::env::var("INFIGRAPH_PDF_MODE").unwrap_or_else(|_| "auto".into());
         ensure!(

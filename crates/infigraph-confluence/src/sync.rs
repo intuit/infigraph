@@ -1098,7 +1098,7 @@ mod tests {
             "version":{"number":1},
             "body":{"view":{"value":"<p>Refresh cached data only after the pending write has completed successfully.</p>","representation":"view"}}
         }))?;
-        let pipeline = MarkdownPages::new()?;
+        let pipeline = MarkdownPages::native();
         for prefix in ["", "team/one/", "team/two/"] {
             let (docs, chunks, links) =
                 sync.convert_pages(std::slice::from_ref(&page), &pipeline, prefix)?;
