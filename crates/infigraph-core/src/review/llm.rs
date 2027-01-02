@@ -513,11 +513,7 @@ pub fn build_review_prompt(enriched: &EnrichedReport, context: Option<&str>) -> 
         ));
 
         if let Some(ref source) = sym.source {
-            let truncated = if source.len() > 2000 {
-                &source[..2000]
-            } else {
-                source.as_str()
-            };
+            let truncated = &source[..source.floor_char_boundary(2000)];
             prompt.push_str(&format!("**Current source:**\n```\n{}\n```\n\n", truncated));
         }
 

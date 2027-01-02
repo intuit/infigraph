@@ -462,11 +462,7 @@ pub fn append_activity_log(out: &mut String, path: &str) {
                         let marker = if status == "ok" { "" } else { " FAILED" };
                         let args_obj = entry.get("args").cloned().unwrap_or(json!({}));
                         let args_str = serde_json::to_string(&args_obj).unwrap_or_default();
-                        let preview = if args_str.len() > 80 {
-                            &args_str[..80]
-                        } else {
-                            &args_str
-                        };
+                        let preview = &args_str[..args_str.floor_char_boundary(80)];
                         out.push_str(&format!("- `{tool}`{marker} {preview}\n"));
                     }
                 }
@@ -629,11 +625,7 @@ pub fn tool_purge_sessions(args: &Value) -> Result<String> {
         older_than_days
     );
     for s in &to_purge {
-        let preview = if s.summary.len() > 60 {
-            &s.summary[..60]
-        } else {
-            &s.summary
-        };
+        let preview = &s.summary[..s.summary.floor_char_boundary(60)];
         out.push_str(&format!("- {}: {preview}\n", s.id));
     }
     Ok(out)

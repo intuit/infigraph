@@ -412,7 +412,7 @@ pub fn format_table(report: &VulnReport) -> String {
     // Findings
     for f in &report.findings {
         let summary_truncated = if f.summary.len() > 60 {
-            format!("{}...", &f.summary[..57])
+            format!("{}...", &f.summary[..f.summary.floor_char_boundary(57)])
         } else {
             f.summary.clone()
         };
