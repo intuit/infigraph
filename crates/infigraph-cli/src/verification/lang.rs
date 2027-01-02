@@ -153,9 +153,10 @@ fn prove(answer: &str, evidence: &[&str], roots: &[&str]) -> Option<bool> {
     }
     let mut targets = entries.iter().filter(|(s, _)| s.name == target);
     let (py, owner) = targets.next()?;
+    let owner = owner.canonicalize().ok()?;
     let expected = dir.canonicalize().ok()?.join(format!("{module}.py"));
     if targets.next().is_some()
-        || !expected.starts_with(owner)
+        || !expected.starts_with(&owner)
         || owner.join(py.path) != expected
         || Path::new(py.path).is_absolute()
     {
@@ -209,6 +210,12 @@ mod tests {
         let roots = [root.to_str().unwrap(), provider.to_str().unwrap()];
         let claim = "relay(3,9) returns 9";
         assert!(supported(claim, &[js, py], &roots));
+        let alias = provider.join("../src");
+        assert!(supported(
+            claim,
+            &[js, py],
+            &[roots[0], alias.to_str().unwrap()]
+        ));
         assert!(!supported("relay(3,9) returns 3", &[js, py], &roots));
         assert!(!supported(claim, &[js, py], &[roots[0]; 2]));
         for (a, b) in [
