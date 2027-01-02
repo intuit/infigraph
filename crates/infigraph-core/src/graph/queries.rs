@@ -965,6 +965,8 @@ pub struct SymbolWithDocstring {
     pub kind: String,
     pub file: String,
     pub docstring: String,
+    pub start_line: u32,
+    pub end_line: u32,
 }
 
 // ── Shared skeleton data + formatter (used by both Kuzu GraphQuery and CozoStore) ──
