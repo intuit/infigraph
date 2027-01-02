@@ -21,7 +21,11 @@ pub fn open_doc_index(args: &Value) -> Result<infigraph_docs::DocIndex> {
     Ok(idx)
 }
 
+// Serialize start and stop, including worker shutdown, without joining under the registry lock.
+static DOC_WATCH_LIFECYCLE: Mutex<()> = Mutex::new(());
+
 pub struct DocWatcherEntry {
+    worker: std::thread::JoinHandle<()>,
     pub stop_tx: mpsc::Sender<()>,
     pub path: String,
 }
@@ -159,7 +163,7 @@ pub fn tool_index_docs(args: &Value) -> Result<String> {
         .and_then(|p| p.as_str())
         .context("missing 'path'")?;
 
-    if let Some(cli) = find_infigraph_cli() {
+    if let Some(cli) = find_infigraph_cli().filter(|_| !is_remote_mode()) {
         let output = std::process::Command::new(&cli)
             .args(["index-docs"])
             .current_dir(path)
@@ -313,7 +317,7 @@ pub fn tool_reindex_docs(args: &Value) -> Result<String> {
         .and_then(|p| p.as_str())
         .context("missing 'path'")?;
 
-    if let Some(cli) = find_infigraph_cli() {
+    if let Some(cli) = find_infigraph_cli().filter(|_| !is_remote_mode()) {
         let output = std::process::Command::new(&cli)
             .args(["reindex-docs"])
             .current_dir(path)
@@ -453,9 +457,11 @@ pub fn tool_index_confluence_pages(args: &Value) -> Result<String> {
     idx.init()?;
     let store = idx.store().context("DocStore not initialized")?;
 
-    let source_id = format!("confluence::{}", space);
+    let prefix = infigraph_docs::document_prefix(&root)?;
+    let source_id = format!("{prefix}confluence::{space}");
     store.upsert_source(&source_id, "confluence", "", space)?;
 
+    let pipeline = infigraph_docs::MarkdownPages::new()?;
     let mut docs = Vec::new();
     let mut all_chunks = Vec::new();
 
@@ -473,29 +479,8 @@ pub fn tool_index_confluence_pages(args: &Value) -> Result<String> {
             continue;
         }
 
-        let file_id = format!("confluence://{}/{}", space, page_id);
-        let hash = {
-            use sha2::{Digest, Sha256};
-            let mut h = Sha256::new();
-            h.update(content.as_bytes());
-            format!("{:x}", h.finalize())
-        };
-
-        let doc = infigraph_docs::extract::ExtractedDoc {
-            file: file_id.clone(),
-            title: Some(title.to_string()),
-            content_hash: hash.clone(),
-            format: infigraph_docs::extract::DocFormat::Markdown,
-            text: content.to_string(),
-            page_count: Some(1),
-        };
-
-        let chunks = infigraph_docs::chunk::chunk_document(
-            &doc,
-            &file_id,
-            &hash,
-            infigraph_docs::chunk::ChunkStrategy::HeadingBounded,
-        );
+        let file_id = format!("{prefix}confluence://{space}/{page_id}");
+        let (doc, chunks) = pipeline.prepare(file_id, title, content)?;
         all_chunks.extend(chunks);
         docs.push(doc);
     }
@@ -516,13 +501,17 @@ pub fn tool_index_confluence_pages(args: &Value) -> Result<String> {
     if !all_chunks.is_empty() {
         let chunk_refs: Vec<&infigraph_docs::chunk::Chunk> = all_chunks.iter().collect();
         let changed_files: Vec<&str> = docs.iter().map(|d| d.file.as_str()).collect();
-        infigraph_docs::embed::update_doc_embeddings(store, &root, &chunk_refs, &changed_files)?;
+        infigraph_docs::update_index_embeddings(store, &root, &chunk_refs, &changed_files)?;
     }
 
     if !docs.is_empty() {
         let all_doc_ids: std::collections::HashSet<String> = {
             let existing = store.get_doc_hashes().unwrap_or_default();
-            existing.keys().cloned().collect()
+            existing
+                .keys()
+                .filter(|id| id.starts_with(&prefix))
+                .cloned()
+                .collect()
         };
         for doc in &docs {
             infigraph_docs::links::extract_and_link_doc(store, doc, &all_doc_ids);
@@ -558,40 +547,64 @@ pub fn tool_watch_docs(args: &Value) -> Result<String> {
     let root = PathBuf::from(path).canonicalize().context("invalid path")?;
     let root_str = root.to_string_lossy().replace('\\', "/");
 
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let _lifecycle = DOC_WATCH_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = get_doc_watchers();
+    let map = guard
+        .as_mut()
+        .context("document watcher registry unavailable")?;
+    if let Some((id, _)) = map.iter().find(|(_, e)| e.path == root_str) {
+        return Ok(format!(
+            "Document watcher started previously.\nID: {id}\nPath: {root_str}"
+        ));
+    }
+
+    let (stop_tx, stop_rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::channel();
     let watcher_id = format!(
         "docwatch-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_millis()
+            .as_nanos()
     );
-
-    {
-        let mut guard = DOC_WATCHERS.lock().unwrap();
-        if let Some(map) = guard.as_mut() {
-            map.insert(
-                watcher_id.clone(),
-                DocWatcherEntry {
-                    stop_tx,
-                    path: root_str.clone(),
-                },
-            );
+    struct Registration(String);
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            if let Some(map) = get_doc_watchers().as_mut() {
+                map.remove(&self.0);
+            }
         }
     }
-
     let watcher_id_clone = watcher_id.clone();
     let log_prefix = watcher_id[..16.min(watcher_id.len())].to_string();
-    std::thread::spawn(move || {
-        if let Err(e) = infigraph_docs::watch::watch_docs(&root, debounce_ms, stop_rx, &log_prefix)
-        {
+    let worker = std::thread::Builder::new().spawn(move || {
+        let _registration = Registration(watcher_id_clone);
+        let ready = move || {
+            let _ = ready_tx.send(());
+        };
+        if let Err(e) = infigraph_docs::watch::watch_docs_with_ready(
+            &root,
+            debounce_ms,
+            stop_rx,
+            &log_prefix,
+            ready,
+        ) {
             eprintln!("[{log_prefix}] watcher error: {e}");
         }
-        let mut guard = DOC_WATCHERS.lock().unwrap();
-        if let Some(map) = guard.as_mut() {
-            map.remove(&watcher_id_clone);
-        }
-    });
+    })?;
+    ready_rx
+        .recv()
+        .context("document watcher failed to register")?;
+    map.insert(
+        watcher_id.clone(),
+        DocWatcherEntry {
+            worker,
+            stop_tx,
+            path: root_str.clone(),
+        },
+    );
 
     Ok(format!(
         "Document watcher started.\nID: {watcher_id}\nPath: {root_str}\nDebounce: {debounce_ms}ms\nUse stop_watch_docs to stop."
@@ -603,15 +616,22 @@ pub fn tool_stop_watch_docs(args: &Value) -> Result<String> {
         .get("watcher_id")
         .and_then(|v| v.as_str())
         .context("missing 'watcher_id'")?;
-    let mut guard = DOC_WATCHERS.lock().unwrap();
-    if let Some(map) = guard.as_mut() {
-        if let Some(entry) = map.remove(watcher_id) {
-            let _ = entry.stop_tx.send(());
-            return Ok(format!(
-                "Document watcher {watcher_id} stopped (was watching: {}).",
-                entry.path
-            ));
-        }
+    let _lifecycle = DOC_WATCH_LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = get_doc_watchers()
+        .as_mut()
+        .and_then(|map| map.remove(watcher_id));
+    if let Some(entry) = entry {
+        let _ = entry.stop_tx.send(());
+        entry
+            .worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("document watcher panicked"))?;
+        return Ok(format!(
+            "Document watcher {watcher_id} stopped (was watching: {}).",
+            entry.path
+        ));
     }
     Ok(format!("No active document watcher with ID {watcher_id}"))
 }

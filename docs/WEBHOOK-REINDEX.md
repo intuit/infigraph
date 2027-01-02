@@ -53,6 +53,8 @@ Receives GitHub push events and triggers background reindexing.
 
 ### GET /webhook/status
 
+Requires `Authorization: Bearer <key>` using `INFIGRAPH_API_KEY`.
+
 Returns current reindex state.
 
 **Response:**
@@ -79,7 +81,7 @@ Returns current reindex state.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `WEBHOOK_SECRET` | *(none)* | HMAC secret for X-Hub-Signature-256 validation. **If unset, signature validation is skipped** (fail-open for local dev). |
+| `WEBHOOK_SECRET` | required for POST | Missing or blank secrets disable reindex requests. |
 | `GROUP_NAME` | `org` | Infigraph group name for group build |
 | `CLONE_DIR` | `/app/data/repos` | Directory where repos are cloned |
 | `INFIGRAPH_BIN` | `/app/infigraph` | Path to the infigraph CLI binary |
@@ -130,7 +132,7 @@ Every webhook request is validated using the `X-Hub-Signature-256` header:
 
 ### Fail-Open Behavior
 
-When `WEBHOOK_SECRET` is **not set**, all webhook requests are accepted without signature validation. This is intentional for local development but **must not be used in production**.
+The HTTP handler rejects reindex requests when the secret is missing or blank.
 
 **Production checklist:**
 - [ ] `WEBHOOK_SECRET` is set and non-empty
@@ -140,7 +142,7 @@ When `WEBHOOK_SECRET` is **not set**, all webhook requests are accepted without 
 
 ### No Auth Header Required
 
-The webhook endpoint does not require the `Authorization: Bearer <key>` header used by other MCP endpoints. Authentication is handled entirely through the HMAC signature, which is the standard mechanism for GitHub webhooks.
+The POST endpoint does not require the `Authorization: Bearer <key>` header used by other MCP endpoints. Authentication is handled entirely through the HMAC signature, which is the standard mechanism for GitHub webhooks.
 
 ## Error Handling
 
@@ -187,17 +189,17 @@ The HTTP handler is a thin wrapper: read body → extract signature header → c
 
 ## Testing
 
-17 tests cover the webhook functionality:
+Tests cover the webhook functionality:
 
-### HMAC Validation (6 tests)
+### HMAC Validation
 - Valid signature accepted
 - Wrong signature rejected
 - Missing signature rejected (when secret configured)
-- No secret configured → pass (fail-open)
+- Missing secret → rejected at the HTTP boundary
 - Missing `sha256=` prefix rejected
 - Non-hex signature rejected
 
-### Decision Logic (7 tests)
+### Decision Logic
 - Bad JSON → 400
 - Non-default branch → ignored
 - Default branch push → accepted
@@ -206,10 +208,10 @@ The HTTP handler is a thin wrapper: read body → extract signature header → c
 - Custom default branch (e.g., `develop`)
 - Bad signature → 401
 
-### HTTP Integration (4 tests)
+### HTTP Integration
 - POST valid push → 200 accepted
 - POST bad signature → 401
-- GET /webhook/status → 200
+- Authenticated GET /webhook/status → 200
 - REINDEXING flag cleared after spawn (even on failure)
 
 ## Production Roadmap

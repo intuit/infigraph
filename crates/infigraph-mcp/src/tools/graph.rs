@@ -555,10 +555,21 @@ pub fn tool_get_doc_context(args: &Value) -> Result<String> {
 
     let backend = prism.backend().context("not initialized")?;
 
-    let detail = backend
+    let qualified;
+    let symbol_id = match backend.repo_filter() {
+        Some(repo) if !symbol_id.starts_with(&format!("{repo}/")) => {
+            qualified = format!("{repo}/{symbol_id}");
+            qualified.as_str()
+        }
+        _ => symbol_id,
+    };
+    let mut detail = backend
         .find_symbol_by_id(symbol_id)?
         .context(format!("symbol '{}' not found", symbol_id))?;
 
+    detail.file = super::helpers::checkout_file(backend.repo_filter(), &detail.file)
+        .context("symbol outside current repository")?
+        .to_owned();
     let mut out = format!("=== {} {} ===\n", detail.kind, detail.name);
     out.push_str(&format!(
         "File:  {}:{}-{}\n",

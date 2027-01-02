@@ -27,6 +27,7 @@ pub enum DocFormat {
     Html,
     Rtf,
     Xml,
+    Epub,
 }
 
 impl DocFormat {
@@ -44,12 +45,14 @@ impl DocFormat {
             Self::Html => "html",
             Self::Rtf => "rtf",
             Self::Xml => "xml",
+            Self::Epub => "epub",
         }
     }
 }
 
-pub fn extract_document(path: &Path, bytes: &[u8], ext: &str) -> Result<ExtractedDoc> {
-    let format = match ext {
+pub(crate) fn document_format(ext: &str) -> Result<DocFormat> {
+    Ok(match ext {
+        "epub" => DocFormat::Epub,
         "md" | "markdown" => DocFormat::Markdown,
         "txt" => DocFormat::PlainText,
         "rst" => DocFormat::Rst,
@@ -63,7 +66,11 @@ pub fn extract_document(path: &Path, bytes: &[u8], ext: &str) -> Result<Extracte
         "rtf" => DocFormat::Rtf,
         "xml" | "xsl" | "xsd" | "svg" | "plist" => DocFormat::Xml,
         _ => anyhow::bail!("unsupported document format: {ext}"),
-    };
+    })
+}
+
+pub fn extract_document(path: &Path, bytes: &[u8], ext: &str) -> Result<ExtractedDoc> {
+    let format = document_format(ext)?;
 
     let (text, title, page_count) = match format {
         DocFormat::Markdown
@@ -78,6 +85,7 @@ pub fn extract_document(path: &Path, bytes: &[u8], ext: &str) -> Result<Extracte
         DocFormat::Html => extract_html(bytes)?,
         DocFormat::Rtf => extract_rtf(bytes)?,
         DocFormat::Xml => extract_xml(bytes)?,
+        DocFormat::Epub => anyhow::bail!("EPUB requires Docling"),
     };
 
     Ok(ExtractedDoc {
@@ -107,8 +115,9 @@ fn extract_pdf(path: &Path, bytes: &[u8]) -> Result<(String, Option<String>, Opt
             let mut pages_text = Vec::new();
             for i in 0..page_count {
                 match doc.extract_text(i) {
-                    Ok(text) => pages_text.push(text),
+                    Ok(text) => pages_text.push(text.replace('\x0c', "\n")),
                     Err(e) => {
+                        pages_text.push(String::new());
                         eprintln!(
                             "warning: PDF page {} extraction failed in {}: {e}",
                             i + 1,
@@ -117,10 +126,10 @@ fn extract_pdf(path: &Path, bytes: &[u8]) -> Result<(String, Option<String>, Opt
                     }
                 }
             }
-            let text = pages_text.join("\n");
+            let text = pages_text.join("\x0c");
             let title = text
-                .lines()
-                .next()
+                .split(['\x0c', '\n'])
+                .find(|line| !line.trim().is_empty())
                 .map(|l| l.trim().to_string())
                 .filter(|t| !t.is_empty());
             let count = if page_count > 0 {

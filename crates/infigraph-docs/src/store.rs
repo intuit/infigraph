@@ -271,12 +271,8 @@ impl DocStore {
         space_key: &str,
     ) -> Result<()> {
         let conn = self.connection()?;
-        let _ = conn.query(&format!(
-            "MATCH (s:Source) WHERE s.id = '{}' DETACH DELETE s",
-            escape_str(id)
-        ));
         conn.query(&format!(
-            "CREATE (s:Source {{id: '{}', source_type: '{}', base_url: '{}', space_key: '{}', last_synced: '{}'}})",
+            "MERGE (s:Source {{id: '{}'}}) SET s.source_type = '{}', s.base_url = '{}', s.space_key = '{}', s.last_synced = '{}'",
             escape_str(id),
             escape_str(source_type),
             escape_str(base_url),

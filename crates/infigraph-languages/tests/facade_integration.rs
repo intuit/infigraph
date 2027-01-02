@@ -148,3 +148,57 @@ fn test_infigraph_index_incremental_skips_unchanged() {
     let r2 = tg.index().unwrap();
     assert_eq!(r2.indexed_files, 0, "unchanged file should be skipped");
 }
+
+#[test]
+fn javascript_methods() {
+    use infigraph_core::model::{RelationKind, SymbolKind};
+
+    let registry = bundled_registry().unwrap();
+    let js = registry.for_extension(".js").unwrap();
+    let src = br#"
+        module.exports = class Handler {
+            run() { const send = () => this.send(); return send(); }
+            send() { return 1; }
+        };
+        const api = {
+            get url() { return build(); },
+            redirect() { return this.url; },
+            encode: function () { return escapeUrl(); },
+            format: x => stringify(x),
+            data: 42
+        };
+        Handler.prototype.attach = function attach() { return upload(); };
+        api.close = () => shutdown();
+        api.count = 1;
+    "#;
+    let file = infigraph_core::extract::extract_file("x.js", src, js).unwrap();
+    let mut methods: Vec<_> = file
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Method)
+        .map(|s| s.name.as_str())
+        .collect();
+    methods.sort_unstable();
+    assert_eq!(
+        methods,
+        ["attach", "close", "encode", "format", "redirect", "run", "send", "url"]
+    );
+    assert!(file.symbols.iter().any(|s| s.id == "x.js::Handler::run"));
+    for (caller, callee) in [
+        ("run", "send"),
+        ("url", "build"),
+        ("encode", "escapeUrl"),
+        ("format", "stringify"),
+        ("attach", "upload"),
+        ("close", "shutdown"),
+    ] {
+        assert!(
+            file.relations.iter().any(|r| {
+                r.kind == RelationKind::Calls
+                    && r.source_id == format!("x.js::{caller}")
+                    && r.target_id == format!("x.js::{callee}")
+            }),
+            "{caller} -> {callee}"
+        );
+    }
+}

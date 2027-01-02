@@ -186,6 +186,7 @@ pub(crate) fn cmd_group(root: &Path, action: GroupAction) -> Result<()> {
                     skipped
                 );
             }
+            infigraph_core::multi::api::refresh(&registry, &group);
             // Auto-start watcher for each repo in group
             for repo_name in &g.repos {
                 if let Some(entry) = registry.repos.get(repo_name) {
@@ -265,12 +266,14 @@ pub(crate) fn cmd_group(root: &Path, action: GroupAction) -> Result<()> {
             }
         }
         GroupAction::Deps { group } => {
+            eprintln!("Coverage: static HTTP, MCP tools, static Kafka topics from Python and KafkaJS, gRPC stub and package heuristics. Other event buses and dynamic dispatch are not checked.");
             let group = registry.resolve_group_key(&group);
-            let deps = infigraph_core::multi::detect_cross_service_deps(
+            let mut deps = infigraph_core::multi::detect_cross_service_deps(
                 &registry,
                 &group,
                 bundled_registry,
             )?;
+            infigraph_core::multi::api::append_inferred_dependencies(&registry, &group, &mut deps)?;
             if deps.is_empty() {
                 println!(
                     "No cross-service dependencies found in group '{}'. Run 'infigraph group sync {}' first.",
@@ -300,7 +303,7 @@ pub(crate) fn cmd_group(root: &Path, action: GroupAction) -> Result<()> {
                 bundled_registry,
             )?;
             println!(
-                "Linked {} cross-service CALLS_SERVICE edges in group '{}'.",
+                "Linked {} cross-service links (CALLS_SERVICE and inferred HTTP/MCP/Kafka) in group '{}'.",
                 count, group
             );
             let ns_count =
@@ -409,7 +412,10 @@ pub(crate) fn cmd_group(root: &Path, action: GroupAction) -> Result<()> {
                 &group,
                 bundled_registry,
             )?;
-            println!("  {} CALLS_SERVICE edges", edge_count);
+            println!(
+                "  {} cross-service links (CALLS_SERVICE and inferred HTTP/MCP/Kafka)",
+                edge_count
+            );
 
             // Step 3b: Link cross-repo namespace-qualified (e.g. C++ static-lib) calls
             println!("=== Step 3b/5: Linking cross-repo namespace calls ===");
@@ -455,21 +461,9 @@ pub(crate) fn cmd_group(root: &Path, action: GroupAction) -> Result<()> {
                 .get(&group)
                 .context(format!("group '{}' not found", group))?
                 .clone();
-            // A repo Step 1 skipped (git commit unchanged since last index) has nothing
-            // new for doc-indexing either — docs are git-tracked in the same tree, so an
-            // unchanged commit means unchanged docs too. `--full` naturally sidesteps this:
-            // index_group puts every repo in `results` when full=true, so this gate skips
-            // nothing and all repos get doc-indexed (covers e.g. a repo indexed before doc
-            // support existed).
-            let processed: std::collections::HashSet<&str> =
-                results.iter().map(|(r, _, _)| r.as_str()).collect();
+            // Extraction settings can change without a new commit. DocIndex checks file hashes.
             let mut bfs_discovered = 0;
-            let mut skipped_docs = 0;
             for repo_name in &g.repos {
-                if !processed.contains(repo_name.as_str()) {
-                    skipped_docs += 1;
-                    continue;
-                }
                 let entry = registry
                     .repos
                     .get(repo_name)
@@ -511,12 +505,9 @@ pub(crate) fn cmd_group(root: &Path, action: GroupAction) -> Result<()> {
             if is_remote {
                 println!(
                     "=== Step 5/5: Indexed docs for {} repos, {} BFS discoveries, embeddings in pgvector ===",
-                    processed.len(),
+                    g.repos.len(),
                     bfs_discovered
                 );
-                if skipped_docs > 0 {
-                    println!("  [docs] skipped {skipped_docs} unchanged repos");
-                }
             } else {
                 println!("=== Step 5/5: Building combined document store ===");
                 let doc_stats = infigraph_docs::combined::build_combined_docs(&registry, &group)?;

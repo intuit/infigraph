@@ -120,6 +120,36 @@ fn apply_repo_filter(prism: &mut Infigraph, raw_path: &str) {
 #[cfg(not(feature = "remote"))]
 fn apply_repo_filter(_prism: &mut Infigraph, _raw_path: &str) {}
 
+/// Convert a stored graph file key to the path inside this checkout. A shared
+/// graph must never supply an unrelated repository's file or a path escape.
+pub(super) fn checkout_file<'a>(repo: Option<&str>, file: &'a str) -> Option<&'a str> {
+    let Some(repo) = repo else { return Some(file) };
+    let relative = file.strip_prefix(repo)?.strip_prefix('/')?;
+    (!relative.is_empty()
+        && std::path::Path::new(relative)
+            .components()
+            .all(|p| matches!(p, std::path::Component::Normal(_))))
+    .then_some(relative)
+}
+
+#[test]
+fn checkout_file_scopes_remote_keys() {
+    let scope = Some("org/app");
+    assert_eq!(
+        checkout_file(scope, "org/app/src/app.py"),
+        Some("src/app.py")
+    );
+    for file in [
+        "org/apple/main",
+        "org/app/../other/main",
+        "org/app//etc",
+        "main",
+    ] {
+        assert_eq!(checkout_file(scope, file), None);
+    }
+    assert_eq!(checkout_file(None, "src/app.py"), Some("src/app.py"));
+}
+
 pub fn find_infigraph_cli() -> Option<std::path::PathBuf> {
     let bin_name = if cfg!(windows) {
         "infigraph.exe"

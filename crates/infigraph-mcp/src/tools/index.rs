@@ -60,11 +60,12 @@ pub fn tool_index_project(args: &Value) -> Result<String> {
     let mut prism = open_prism(args)?;
     #[cfg(feature = "remote")]
     if is_remote_mode() {
-        let repo_name = std::path::Path::new(path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string());
-        prism.set_namespace(&repo_name);
+        // Match CLI indexing and read filters, including when the checkout is renamed.
+        let namespace = infigraph_core::multi::Registry::load()?
+            .resolve_repo_namespace(prism.root())
+            .context("remote indexing requires a registered repo. Run infigraph group add first")?;
+        prism.set_namespace(&namespace);
+        prism.set_repo_filter(&namespace);
     }
     let result = prism.index()?;
 

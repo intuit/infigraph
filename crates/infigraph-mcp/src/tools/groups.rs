@@ -179,15 +179,16 @@ pub fn tool_group_deps(args: &Value) -> Result<String> {
         .context("missing 'group_name' argument")?;
 
     let registry = Registry::load()?;
-    let deps = infigraph_core::multi::detect_cross_service_deps(
+    let mut deps = infigraph_core::multi::detect_cross_service_deps(
         &registry,
         group_name,
         infigraph_languages::bundled_registry,
     )?;
 
+    infigraph_core::multi::api::append_inferred_dependencies(&registry, group_name, &mut deps)?;
     if deps.is_empty() {
         return Ok(format!(
-            "No cross-service dependencies found in group '{}'. Run group_sync first.",
+            "No cross-service dependencies found in group '{}'. Run group_sync first.\nCoverage: static HTTP, MCP tools, static Kafka topics from Python and KafkaJS, gRPC stub and package heuristics. Other event buses and dynamic dispatch are not checked.",
             group_name
         ));
     }
@@ -208,6 +209,7 @@ pub fn tool_group_deps(args: &Value) -> Result<String> {
             d.caller_file
         ));
     }
+    out.push_str("Coverage: static HTTP, MCP tools, static Kafka topics from Python and KafkaJS, gRPC stub and package heuristics. Other event buses and dynamic dispatch are not checked.");
     Ok(out)
 }
 
@@ -274,7 +276,7 @@ pub fn tool_group_link(args: &Value) -> Result<String> {
         )?;
 
     Ok(format!(
-        "Linked {} cross-service CALLS_SERVICE edges and {} cross-repo namespace-qualified CALLS_SERVICE edges in group '{}'.",
+        "Linked {} cross-service links (CALLS_SERVICE and inferred HTTP/MCP/Kafka) and {} cross-repo namespace-qualified CALLS_SERVICE edges in group '{}'.",
         count, ns_count, group_name
     ))
 }
@@ -464,7 +466,7 @@ pub fn tool_group_build(args: &Value) -> Result<String> {
     // Step 3: Link cross-service calls
     let edge_count = multi::link_cross_service_calls(&registry, group_name, bundled_registry)?;
     out.push_str(&format!(
-        "Step 3/5 — {} CALLS_SERVICE edges linked\n",
+        "Step 3/5 — {} cross-service links (CALLS_SERVICE and inferred HTTP/MCP/Kafka) linked\n",
         edge_count
     ));
 

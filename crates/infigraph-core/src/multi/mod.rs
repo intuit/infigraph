@@ -1,3 +1,4 @@
+pub mod api;
 mod bridge;
 pub mod combined;
 mod cross_service;
@@ -625,6 +626,7 @@ pub fn sync_group_contracts(
         .get_mut(group_name)
         .context("group not found")?;
     group.contracts = all_contracts;
+    api::refresh(registry, group_name);
     registry.save()?;
 
     Ok(count)
@@ -865,6 +867,7 @@ pub fn index_group(
         }
     }
 
+    api::refresh(registry, group_name);
     Ok(results)
 }
 

@@ -101,6 +101,28 @@ fn fixture() -> Vec<FileExtraction> {
 }
 
 #[test]
+fn large_incremental_write_replaces_only_changed_file() {
+    let (_dir, backend) = make_backend();
+    let mut files = fixture();
+    backend.upsert_files_bulk(&files, true).unwrap();
+
+    let file = &mut files[0];
+    file.relations.clear();
+    file.symbols = (0..10_001)
+        .map(|i| {
+            let name = format!("field{i}");
+            let id = format!("{}::{name}", file.file);
+            sym(&id, &name, SymbolKind::Method, &file.file, i, i)
+        })
+        .collect();
+    backend.upsert_files_bulk(&files[..1], false).unwrap();
+
+    let stats = backend.stats().unwrap();
+    assert_eq!(stats.files, 2);
+    assert_eq!(stats.symbols, 10_002);
+}
+
+#[test]
 fn test_backend_upsert_bulk_and_stats() {
     let (_dir, backend) = make_backend();
     backend

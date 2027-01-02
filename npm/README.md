@@ -8,7 +8,7 @@ npm wrapper for [infigraph](https://github.com/intuit/infigraph) — code intell
 npm install -g @intuit/infigraph
 ```
 
-This downloads the pre-built native binary for your platform.
+This downloads the pre-built native binary for your platform. Direct release archive downloads require GitHub CLI attestation verification.
 
 ## Usage
 
@@ -22,10 +22,11 @@ infigraph-mcp
 
 ## MCP Configuration
 
-MCP registration happens automatically on install via `infigraph install`. To re-run manually:
+Register only the agent you want.
+
 
 ```bash
-infigraph install    # register
+infigraph install --agent codex
 infigraph uninstall  # unregister
 ```
 
@@ -39,10 +40,7 @@ INFIGRAPH_MIRROR=https://artifact.example.com/infigraph npm install -g @intuit/i
 
 ## Migration from Terragraph
 
-If you previously used Terragraph, the installer automatically:
-1. Removes the terragraph binary and MCP config
-2. Migrates `.terragraph/` data directories to `.infigraph/`
-3. Keeps old `.terragraph/` as backup
+Review existing Terragraph settings and data before migrating manually.
 
 ## Supported Platforms
 

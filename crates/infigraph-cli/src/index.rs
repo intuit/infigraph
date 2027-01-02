@@ -236,9 +236,12 @@ pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
         eprintln!("      One entry per line. Lines starting with # are comments.");
     }
 
+    let scip = std::env::var("INFIGRAPH_AUTO_SCIP").as_deref() == Ok("1");
     // Compute and save embeddings — only for new/changed symbols
     if no_embed {
-        auto_scip(root, &result, prism.backend())?;
+        if scip {
+            auto_scip(root, &result, prism.backend())?;
+        }
         return Ok(());
     }
     {
@@ -282,7 +285,9 @@ pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
     drop(prism);
 
     // SCIP enrichment in a detached child process — parent returns immediately.
-    spawn_scip_child_process(root, &detected_languages);
+    if scip {
+        spawn_scip_child_process(root, &detected_languages);
+    }
 
     if let Err(e) = infigraph_core::claude_md::ensure_project_claude_md(root) {
         eprintln!("warning: failed to update project CLAUDE.md: {e}");

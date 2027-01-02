@@ -11,7 +11,11 @@ readme.workspace = true
 description = "AST-powered code analysis framework — parser, graph, diff, and analysis engine"
 
 [dependencies]
+quick-xml = { version = "0.37", features = ["serialize"] }
 tree-sitter.workspace = true
+tree-sitter-go = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-typescript = "0.23"
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
@@ -66,7 +70,6 @@ features = ["postgres"]
 optional = true
 
 [dev-dependencies]
-tree-sitter-python = "0.25"
 tree-sitter-kotlin-ng = "1.1"
 tree-sitter-dart = "0.2"
 cargo-husky = { version = "1", default-features = false, features = ["user-hooks"] }

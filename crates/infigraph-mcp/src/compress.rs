@@ -1542,6 +1542,11 @@ mod kompress {
     }
 
     fn download_model() -> Result<PathBuf, String> {
+        if std::env::var("INFIGRAPH_DOWNLOAD_MODELS").as_deref() != Ok("1") {
+            return Err(
+                "model unavailable locally. Set INFIGRAPH_DOWNLOAD_MODELS=1 to download".into(),
+            );
+        }
         let dir = model_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
 

@@ -286,12 +286,16 @@ fn run() -> Result<()> {
     }
 
     if serve_mode {
+        anyhow::ensure!(
+            std::env::var("INFIGRAPH_API_KEY").is_ok_and(|k| !k.trim().is_empty()),
+            "--serve requires INFIGRAPH_API_KEY"
+        );
         if web::start_mcp_http_server(mcp_port, is_primary, &health_path) {
             let host =
                 std::env::var("INFIGRAPH_MCP_BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
             eprintln!("Infigraph MCP HTTP server at http://{}:{}", host, mcp_port);
         } else {
-            eprintln!("Infigraph MCP HTTP port {} already in use", mcp_port);
+            anyhow::bail!("Cannot bind Infigraph MCP HTTP port {mcp_port}");
         }
         if !mcp_mode {
             loop {

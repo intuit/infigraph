@@ -520,6 +520,23 @@ fn signal_to_noise(output: &str, relevant: &[&str]) -> f64 {
     signal_lines as f64 / lines.len() as f64
 }
 
+fn benchmark_budget(mut request: serde_json::Value, full: &str, relevant: &[&str]) {
+    request["token_budget"] = json!(512);
+    let capped = tool_memory_context(&args(request.clone())).unwrap();
+    assert!(estimate_tokens(&capped) <= 512);
+    assert!(capped.contains("### Code"));
+    eprintln!(
+        "{} | tokens {} -> {} | coverage {:.4} -> {:.4} | signal {:.4} -> {:.4}",
+        request["query"],
+        estimate_tokens(full),
+        estimate_tokens(&capped),
+        relevance_coverage(full, relevant),
+        relevance_coverage(&capped, relevant),
+        signal_to_noise(full, relevant),
+        signal_to_noise(&capped, relevant)
+    );
+}
+
 #[test]
 fn ab_comparison() {
     let _guard = MEMORY_LOCK.lock().unwrap();
@@ -605,6 +622,7 @@ fn ab_comparison() {
         })))
         .unwrap_or_default();
 
+        benchmark_budget(json!({"query": q.query}), &method_b, q.relevant);
         let cov_a = relevance_coverage(&method_a, q.relevant);
         let cov_b = relevance_coverage(&method_b, q.relevant);
         let eff_a = signal_to_noise(&method_a, q.relevant);
@@ -755,6 +773,11 @@ fn depth_tier_comparison() {
         .unwrap_or_default();
 
         let tok_l1 = estimate_tokens(&l1);
+        benchmark_budget(
+            json!({"query": q.query, "file": q.anchor, "depth":"L2", "sources":"code"}),
+            &l2,
+            q.relevant,
+        );
         let tok_l2 = estimate_tokens(&l2);
         let tok_l3 = estimate_tokens(&l3);
 

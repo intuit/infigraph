@@ -1,5 +1,20 @@
 ; JavaScript entity extraction queries
 
+; Inline MCP handlers have independent bodies even when registered in one factory.
+(call_expression
+  function: (member_expression
+    object: (_) @_receiver
+    property: (property_identifier) @_method)
+  arguments: (arguments
+    . [(string (string_fragment) @mcp.name) (identifier) @mcp.name]
+    [(arrow_function) (function_expression) (call_expression)] @mcp.handler .)
+  (#match? @_method "^(registerTool|tool)$")
+  (#match? @_receiver "(?i)(mcp|server$)"))
+
+(call_expression
+  function: (member_expression property: (property_identifier) @_method)
+  (#eq? @_method "callTool")) @mcp.call
+
 ; Function declarations
 (function_declaration
   name: (identifier) @func.name) @func.def
@@ -10,15 +25,25 @@
     name: (identifier) @func.name
     value: (arrow_function)) @func.def)
 
-; Class declarations
+; Classes, including named expressions assigned to module.exports
 (class_declaration
   name: (identifier) @class.name) @class.def
+(class
+  name: (identifier) @class.name) @class.def
 
-; Method definitions in classes
-(class_declaration
-  body: (class_body
-    (method_definition
-      name: (property_identifier) @method.name) @method.def))
+; Class and object methods, including getters and setters
+(method_definition
+  name: (property_identifier) @method.name) @method.def
+
+; Function properties and prototype assignments
+(pair
+  key: (property_identifier) @method.name
+  value: [(function_expression) (arrow_function)]) @method.def
+
+(assignment_expression
+  left: (member_expression
+    property: (property_identifier) @method.name)
+  right: [(function_expression) (arrow_function)]) @method.def
 
 ; Variable/const declarations
 (lexical_declaration

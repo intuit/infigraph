@@ -5,7 +5,7 @@ use serde_json::json;
 
 use infigraph_mcp::tools::docs::{
     auto_start_doc_watch, init_doc_watchers, is_doc_watching, tool_index_docs, tool_search_docs,
-    tool_watch_docs, DOC_WATCHERS,
+    tool_stop_watch_docs, tool_watch_docs, DOC_WATCHERS,
 };
 use infigraph_mcp::tools::helpers::open_prism;
 use infigraph_mcp::tools::index::tool_index_project;
@@ -326,7 +326,7 @@ fn test_doc_watcher_reindexes_new_doc() {
         || {
             tool_search_docs(&json!({"path": &path, "query": "xylophone_zebra_unicorn"}))
                 .map(|r| {
-                    let has = r.contains("xylophone_zebra_unicorn") || r.contains("Unique Guide");
+                    let has = r.contains("docs/guide.md") && r.contains("Unique Guide");
                     if !has {
                         eprintln!("search_docs result: {r}");
                     }
@@ -378,7 +378,7 @@ fn test_doc_watcher_reindexes_no_concurrent_read() {
         tool_search_docs(&json!({"path": &path, "query": "alpha_beta_gamma_unique"})).unwrap();
     eprintln!("search result: {result}");
     assert!(
-        result.contains("alpha_beta_gamma") || result.contains("No Concurrent"),
+        result.contains("docs/noconcurrent.md") && result.contains("No Concurrent"),
         "doc watcher should have reindexed without concurrent readers: {result}"
     );
 }
@@ -548,7 +548,9 @@ fn test_doc_watcher_reindexes_new_doc_new_dir() {
     let found = poll_until(
         || {
             tool_search_docs(&json!({"path": &path, "query": "quantum_flux_capacitor"}))
-                .map(|r| r.contains("quantum_flux_capacitor") || r.contains("Getting Started"))
+                .map(|r| {
+                    r.contains("docs/tutorials/getting-started.md") && r.contains("Getting Started")
+                })
                 .unwrap_or(false)
         },
         Duration::from_secs(15),
@@ -941,62 +943,58 @@ fn test_doc_watcher_prunes_stale_docs() {
 
     let result = tool_search_docs(&json!({"path": &path, "query": "stale_prune_target"})).unwrap();
     assert!(
-        result.contains("stale_prune_target") || result.contains("Delete Me"),
+        result.contains("docs/delete_me.md") && result.contains("Delete Me"),
         "delete_me.md should be indexed initially: {result}"
     );
 
-    // Delete the file from disk
-    std::fs::remove_file(std::path::PathBuf::from(&path).join("docs/delete_me.md")).unwrap();
-
-    // Start doc watcher — it will detect a change and reindex
     let result = tool_watch_docs(&json!({"path": &path, "debounce_ms": 500})).unwrap();
-    assert!(
-        result.contains("Document watcher started"),
-        "watcher should start: {result}"
-    );
-
-    // Trigger a change so watcher reindexes (modify the remaining doc)
-    std::thread::sleep(Duration::from_millis(500));
-    std::fs::write(
-        std::path::PathBuf::from(&path).join("docs/keep.md"),
-        "# Keep\n\nThis doc should persist: keeper_doc_content.\n\nUpdated to trigger reindex.\n",
-    )
-    .unwrap();
-
-    // Wait for reindex to complete
-    let reindexed = poll_until(
+    assert!(result.contains("Document watcher started"));
+    std::fs::remove_file(std::path::Path::new(&path).join("docs/delete_me.md")).unwrap();
+    let pruned = poll_until(
         || {
-            tool_search_docs(&json!({"path": &path, "query": "trigger reindex"}))
-                .map(|r| r.contains("trigger reindex") || r.contains("Updated"))
-                .unwrap_or(false)
+            let mut idx = infigraph_docs::DocIndex::open(std::path::Path::new(&path)).unwrap();
+            idx.init().unwrap();
+            let hashes = idx.store().unwrap().get_doc_hashes().unwrap();
+            hashes.contains_key("docs/keep.md") && !hashes.contains_key("docs/delete_me.md")
         },
         Duration::from_secs(15),
-        "keeper doc should reflect update after reindex",
+        "a deletion alone should prune the stale doc while retaining its sibling",
     );
+    assert!(pruned, "watcher did not prune deleted file");
+}
 
-    stop_all_doc_watchers();
-
-    assert!(reindexed, "doc watcher should have reindexed after change");
-
-    // Verify stale doc is pruned from the graph store directly
-    // (search_docs uses HNSW embeddings on disk which aren't pruned yet)
-    {
-        let mut idx = infigraph_docs::DocIndex::open(std::path::Path::new(&path)).unwrap();
-        idx.init().unwrap();
-        let store = idx.store().unwrap();
-        let hashes = store.get_doc_hashes().unwrap_or_default();
-
-        assert!(
-            !hashes.contains_key("docs/delete_me.md"),
-            "deleted doc should be pruned from doc store, found keys: {:?}",
-            hashes.keys().collect::<Vec<_>>()
-        );
-
-        assert!(
-            hashes.contains_key("docs/keep.md"),
-            "kept doc should still be in doc store"
-        );
-    }
+#[test]
+fn test_doc_watcher_concurrent_start_and_restart() {
+    let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _cleanup = WatcherCleanup;
+    let (_dir, path) = make_project(&[]);
+    let start = || {
+        let reply = tool_watch_docs(&json!({"path": path})).unwrap();
+        reply
+            .lines()
+            .find_map(|s| s.strip_prefix("ID: "))
+            .unwrap()
+            .to_owned()
+    };
+    let barrier = std::sync::Barrier::new(2);
+    let first = std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            barrier.wait();
+            start()
+        });
+        barrier.wait();
+        let id = start();
+        assert_eq!(other.join().unwrap(), id);
+        id
+    });
+    let stop = |id: &str| {
+        let reply = tool_stop_watch_docs(&json!({"watcher_id": id})).unwrap();
+        assert!(reply.contains(" stopped "));
+    };
+    stop(&first);
+    let next = start();
+    assert_ne!(first, next);
+    stop(&next);
 }
 
 /// auto_start_watch should not create duplicate watchers when called multiple times.

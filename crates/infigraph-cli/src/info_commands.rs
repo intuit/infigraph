@@ -744,6 +744,7 @@ pub(crate) fn cmd_memory_context(
     depth: &str,
     sources: &str,
     limit: usize,
+    token_budget: Option<u64>,
 ) -> Result<()> {
     let path = root.to_string_lossy();
     let mut args = json!({
@@ -755,6 +756,9 @@ pub(crate) fn cmd_memory_context(
     });
     if let Some(f) = file {
         args["file"] = json!(f);
+    }
+    if let Some(tokens) = token_budget {
+        args["token_budget"] = json!(tokens);
     }
     let result = infigraph_mcp::tools::memory_context::tool_memory_context(&args)?;
     println!("{result}");

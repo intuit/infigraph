@@ -40,7 +40,30 @@ pub(crate) fn find_mcp_binary() -> Result<PathBuf> {
     )
 }
 
-pub(crate) fn cmd_install() -> Result<()> {
+pub(crate) fn cmd_install(
+    agents: &[String],
+    all: bool,
+    hooks: bool,
+    sessions: bool,
+    instructions: bool,
+) -> Result<()> {
+    let matches = |target: &config_targets::AgentTarget, agent: &str| {
+        target.label.eq_ignore_ascii_case(agent)
+            || target
+                .dir_name
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches('.')
+                .eq_ignore_ascii_case(agent)
+    };
+    for agent in agents {
+        anyhow::ensure!(
+            AGENT_TARGETS.iter().any(|t| matches(t, agent)),
+            "Unknown agent {agent}. Choose from {:?}",
+            AGENT_TARGETS.iter().map(|t| t.label).collect::<Vec<_>>()
+        );
+    }
     let mcp_path = find_mcp_binary()?;
     let mcp_path_str = mcp_path.to_string_lossy().to_string();
 
@@ -50,6 +73,9 @@ pub(crate) fn cmd_install() -> Result<()> {
     let mut configured = Vec::new();
 
     for target in AGENT_TARGETS {
+        if !all && !agents.iter().any(|a| matches(target, a)) {
+            continue;
+        }
         let dir = home.join(target.dir_name);
 
         std::fs::create_dir_all(&dir)
@@ -82,27 +108,32 @@ pub(crate) fn cmd_install() -> Result<()> {
         print_capabilities_summary(&configured);
     }
 
-    // Write primary search instructions to ~/.claude/CLAUDE.md
-    write_claude_md_instructions(&home)?;
+    if instructions {
+        // Write primary search instructions to ~/.claude/CLAUDE.md
+        write_claude_md_instructions(&home)?;
 
-    // Write cursor/windsurf rules
-    write_editor_rules(&home)?;
+        // Write cursor/windsurf rules
+        write_editor_rules(&home)?;
 
-    // Write /infigraph-reindex command to ~/.claude/commands/
-    write_reindex_command(&home)?;
-
-    // Install hooks and Claude Code allowlist
-    crate::hooks::install_enforcement_hook(&home)?;
-    crate::hooks::install_edit_tracker_hook(&home)?;
-    crate::hooks::install_session_save_hook(&home)?;
-    crate::hooks::install_clear_suggest_hook(&home)?;
-    crate::hooks::install_clear_guard_hook(&home)?;
-    crate::hooks::install_session_end_hook(&home)?;
-    crate::hooks::install_test_context_sentinel_hook(&home)?;
-    crate::hooks::install_search_fallback_sentinel_hook(&home)?;
-    crate::hooks::install_claude_allowlist(&home)?;
-
-    // Copy model files to ~/.infigraph/models/
+        // Write /infigraph-reindex command to ~/.claude/commands/
+        write_reindex_command(&home)?;
+    }
+    if hooks {
+        crate::hooks::install_enforcement_hook(&home)?;
+        crate::hooks::install_edit_tracker_hook(&home)?;
+        crate::hooks::install_test_context_sentinel_hook(&home)?;
+        crate::hooks::install_search_fallback_sentinel_hook(&home)?;
+        crate::hooks::install_claude_allowlist(&home)?;
+    }
+    if sessions {
+        crate::hooks::install_session_save_hook(&home)?;
+        crate::hooks::install_clear_suggest_hook(&home)?;
+        crate::hooks::install_clear_guard_hook(&home)?;
+        crate::hooks::install_session_end_hook(&home)?;
+    }
+    if configured.is_empty() {
+        println!("Use infigraph install --agent <name> to register MCP.");
+    }
     install_models(&mcp_path, &home)?;
 
     Ok(())
@@ -463,35 +494,45 @@ pub(crate) fn self_update(version: &str) -> Result<()> {
                 .join("bin")
         });
 
-    let tmp_dir = std::env::temp_dir();
+    let temp = tempfile::tempdir()?;
+    let tmp_dir = temp.path();
     let download_path = tmp_dir.join(&asset_name);
 
-    let mut gh_args = vec![
-        "release".to_string(),
-        "download".to_string(),
-        tag.clone(),
-        "--repo".to_string(),
-        format!("{gh_owner}/{gh_repo}"),
-        "--pattern".to_string(),
-        asset_name.clone(),
-        "--dir".to_string(),
-        tmp_dir.to_string_lossy().to_string(),
-        "--clobber".to_string(),
-    ];
-    if gh_host != "github.com" {
-        gh_args.push("--hostname".to_string());
-        gh_args.push(gh_host.clone());
-    }
-
+    let repo = format!("{gh_owner}/{gh_repo}");
     let status = std::process::Command::new("gh")
-        .args(&gh_args)
+        .env("GH_HOST", &gh_host)
+        .args([
+            "release",
+            "download",
+            &tag,
+            "--repo",
+            &repo,
+            "--pattern",
+            &asset_name,
+            "--dir",
+        ])
+        .arg(tmp_dir)
         .status()
-        .context("failed to run `gh release download`")?;
-
+        .context("failed to run gh release download")?;
     if !status.success() {
         anyhow::bail!("download failed for {asset_name} in release {tag} from {full_repo}");
     }
 
+    let verified = std::process::Command::new("gh")
+        .env("GH_HOST", &gh_host)
+        .args(["attestation", "verify"])
+        .arg(&download_path)
+        .args([
+            "--repo",
+            &repo,
+            "--source-ref",
+            &format!("refs/tags/{tag}"),
+            "--signer-workflow",
+            &format!("{repo}/.github/workflows/release.yml"),
+        ])
+        .status()
+        .context("GitHub CLI with attestation support required")?;
+    anyhow::ensure!(verified.success(), "Release provenance verification failed");
     std::fs::create_dir_all(&install_dir)?;
 
     let bin_suffix = if os == "windows" { ".exe" } else { "" };
@@ -534,18 +575,6 @@ pub(crate) fn self_update(version: &str) -> Result<()> {
 
     for bin in &["infigraph", "infigraph-mcp", "lsp-to-scip"] {
         let _ = std::fs::remove_file(install_dir.join(format!("{bin}{bin_suffix}.old")));
-    }
-
-    if os == "macos" {
-        for bin in &["infigraph", "infigraph-mcp", "lsp-to-scip"] {
-            let _ = std::process::Command::new("xattr")
-                .args([
-                    "-dr",
-                    "com.apple.quarantine",
-                    &install_dir.join(bin).to_string_lossy(),
-                ])
-                .status();
-        }
     }
 
     if let Some(cache_path) = update_cache_path() {
@@ -611,81 +640,13 @@ pub(crate) fn print_update_hint(handle: Option<std::thread::JoinHandle<()>>) {
     }
 }
 
-fn reinstall_hooks() -> Result<()> {
-    let home = dirs::home_dir().context("cannot find home directory")?;
-    println!("\nReinstalling hooks...");
-    crate::hooks::install_enforcement_hook(&home)?;
-    crate::hooks::install_edit_tracker_hook(&home)?;
-    crate::hooks::install_session_save_hook(&home)?;
-    crate::hooks::install_clear_suggest_hook(&home)?;
-    crate::hooks::install_clear_guard_hook(&home)?;
-    crate::hooks::install_session_end_hook(&home)?;
-    crate::hooks::install_test_context_sentinel_hook(&home)?;
-    crate::hooks::install_search_fallback_sentinel_hook(&home)?;
-    crate::hooks::install_claude_allowlist(&home)?;
-    Ok(())
-}
-
 pub(crate) fn cmd_update() -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
-
-    // Try direct binary download via gh release if a new version is available
-    if let Some(latest) = fetch_latest_version() {
-        if version_newer(&latest, current) {
-            println!("Updating infigraph: v{current} → v{latest}");
-            match self_update(&latest) {
-                Ok(()) => {
-                    reinstall_hooks()?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    eprintln!("Binary update failed ({e}), falling back to install script...");
-                }
-            }
-        } else {
-            println!("Already at latest version v{current}.");
-            return Ok(());
-        }
-    }
-
-    // Fallback: install script
-    println!("Downloading latest install script and running it.\n");
-
-    let gh_host = std::env::var("INFIGRAPH_GH_HOST").unwrap_or_else(|_| "github.com".to_string());
-    let gh_owner = std::env::var("INFIGRAPH_GH_OWNER").unwrap_or_else(|_| "intuit".to_string());
-    let gh_repo = "infigraph";
-
-    let is_ghe = gh_host != "github.com";
-    let script_url = if is_ghe {
-        format!(
-            "https://{}/api/v3/repos/{}/{}/contents/install.sh",
-            gh_host, gh_owner, gh_repo
-        )
+    let latest = fetch_latest_version().context("Unable to check latest release")?;
+    if version_newer(&latest, current) {
+        self_update(&latest)?;
     } else {
-        format!(
-            "https://raw.githubusercontent.com/{}/{}/main/install.sh",
-            gh_owner, gh_repo
-        )
-    };
-
-    let cmd = if is_ghe {
-        format!(
-            "gh api -H 'Accept: application/vnd.github.raw' --hostname {} '{}' | bash",
-            gh_host, script_url
-        )
-    } else {
-        format!("curl -fsSL '{}' | bash", script_url)
-    };
-
-    let status = std::process::Command::new("bash")
-        .arg("-c")
-        .arg(cmd)
-        .status()
-        .context("failed to run install script — is `gh` or `curl` installed?")?;
-
-    if !status.success() {
-        anyhow::bail!("update failed (exit code {:?})", status.code());
+        println!("Already at latest version v{current}.");
     }
-
     Ok(())
 }

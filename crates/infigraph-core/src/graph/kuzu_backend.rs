@@ -432,9 +432,12 @@ impl GraphBackend for KuzuBackend {
 
         let _write_lock = self.store.write_lock()?;
 
-        let use_csv = existing_hashes_empty || extractions.len() > 100;
+        // A few generated schemas can produce huge UNWIND queries.
+        let use_parquet = existing_hashes_empty
+            || extractions.len() > 100
+            || extractions.iter().map(|e| e.symbols.len()).sum::<usize>() > 10_000;
 
-        if use_csv {
+        if use_parquet {
             // Parquet bulk path: delete stale → COPY FROM → folders
             if !existing_hashes_empty {
                 let conn = self.store.connection()?;

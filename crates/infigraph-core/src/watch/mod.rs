@@ -110,9 +110,6 @@ where
         ".tox",
     ];
 
-    // Build a registry once for file-extension filtering (no DB needed).
-    let filter_registry = make_registry()?;
-
     let mut changes_since_periodic: usize = 0;
     let mut last_periodic = std::time::Instant::now();
 
@@ -138,6 +135,8 @@ where
         };
 
     let (mut watcher, mut rx) = create_watcher(root, ignore_dirs)?;
+    // Queue startup changes while loading the language registry.
+    let filter_registry = make_registry()?;
 
     loop {
         if stop_rx.try_recv().is_ok() {
@@ -219,21 +218,23 @@ where
                 };
 
                 for path in event.paths {
-                    if should_ignore(&path, ignore_dirs) {
+                    let Ok(relative) = path.strip_prefix(root) else {
+                        continue;
+                    };
+                    if should_ignore(relative, ignore_dirs) {
                         continue;
                     }
-
-                    let rel = match path.strip_prefix(root) {
-                        Ok(r) => r.to_string_lossy().replace('\\', "/"),
-                        Err(_) => continue,
-                    };
+                    let rel = relative.to_string_lossy().replace('\\', "/");
 
                     match watch_kind {
                         WatchEventKind::Removed => {
-                            if let Ok(prism) = open_transient(root, &make_registry) {
-                                let _ = prism.remove_file(&path);
-                                // Also remove files under this path (handles directory removal)
-                                let _ = prism.remove_files_by_prefix(&path);
+                            // A deletion before the first index must not create a database.
+                            if root.join(".infigraph").exists() {
+                                if let Ok(prism) = open_transient(root, &make_registry) {
+                                    let _ = prism.remove_file(&path);
+                                    // Also remove files under this path (handles directory removal)
+                                    let _ = prism.remove_files_by_prefix(&path);
+                                }
                             }
                             changes_since_periodic += 1;
                             on_event(WatchEvent {
@@ -550,10 +551,7 @@ mod tests {
     ///
     /// A custom-prefixed `tempfile::TempDir` reproduces a non-canonical root
     /// deterministically on macOS: it lives under `/var/folders/...`, itself
-    /// a symlink to `/private/var/folders/...`. (The default `TempDir::new()`
-    /// prefix starts with a dot, which the watcher's own hidden-file filter
-    /// would ignore regardless of this bug, so a custom prefix is used to
-    /// keep the test isolated to the canonicalization behavior.)
+    /// a symlink to `/private/var/folders/...`.
     #[test]
     #[cfg(target_os = "macos")]
     fn watch_project_detects_changes_through_symlinked_root() {
@@ -575,21 +573,23 @@ mod tests {
         let events_clone = Arc::clone(&events);
         let (stop_tx, stop_rx) = mpsc::channel();
 
+        let (ready_tx, ready_rx) = mpsc::channel();
         let handle = std::thread::spawn(move || {
             watch_project(
                 &raw_root,
-                || Ok(crate::lang::LanguageRegistry::new()),
+                move || {
+                    let _ = ready_tx.send(());
+                    Ok(crate::lang::LanguageRegistry::new())
+                },
                 50,
                 stop_rx,
                 move |evt| events_clone.lock().unwrap().push(evt),
             )
         });
 
-        // Give the watcher time to register before triggering a change. Under
-        // heavy machine load the notify backend can take noticeably longer to
-        // arm; a too-short wait means the remove fires before the watch is live
-        // and the event is missed entirely, so keep this generous.
-        std::thread::sleep(Duration::from_millis(1000));
+        ready_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("watcher failed to register");
         std::fs::remove_file(&file_path).unwrap();
 
         // Poll rather than a single fixed sleep: fast on a quiet machine,
@@ -597,14 +597,16 @@ mod tests {
         let mut seen = false;
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(100));
-            if !events.lock().unwrap().is_empty() {
+            if events.lock().unwrap().iter().any(|e| {
+                e.kind == WatchEventKind::Removed && e.path == canonical_root.join("watched.txt")
+            }) {
                 seen = true;
                 break;
             }
         }
 
         let _ = stop_tx.send(());
-        let _ = handle.join();
+        handle.join().unwrap().unwrap();
 
         assert!(
             seen,

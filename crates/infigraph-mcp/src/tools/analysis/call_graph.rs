@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use infigraph_core::graph::{filter_dead_code_candidates, GraphBackend};
+use infigraph_core::multi::api::neighbors;
 use serde_json::Value;
 use std::path::Path;
 
@@ -86,6 +87,10 @@ pub fn tool_detect_dead_code(args: &Value) -> Result<String> {
     }
 }
 
+fn coverage(groups: usize) -> String {
+    format!("Coverage: indexed calls and inferred HTTP/MCP/Kafka ({groups} groups checked). Only static Kafka topics from Python and KafkaJS are inferred. Other event buses and dynamic dispatch may be missing.")
+}
+
 pub fn tool_trace_callers(args: &Value) -> Result<String> {
     let prism = open_prism(args)?;
     let symbol_id = args
@@ -118,8 +123,11 @@ pub fn tool_trace_callers(args: &Value) -> Result<String> {
     for id in &ids_to_query {
         callers.extend(backend.callers_of_filtered(id, include_tests)?);
     }
+    let (cross, groups) = neighbors(prism.root(), &ids_to_query, false, 1, backend)?;
+    callers.extend(cross);
     callers.sort();
     callers.dedup();
+    let scope = coverage(groups);
 
     let suffix = if include_tests {
         String::new()
@@ -128,7 +136,10 @@ pub fn tool_trace_callers(args: &Value) -> Result<String> {
     };
 
     if callers.is_empty() {
-        return Ok(format!("No callers found for '{}'{}", symbol_id, suffix));
+        return Ok(format!(
+            "No callers found for '{}'{}\n{scope}",
+            symbol_id, suffix
+        ));
     }
 
     let mut out = String::new();
@@ -147,6 +158,7 @@ pub fn tool_trace_callers(args: &Value) -> Result<String> {
         ));
     }
     out.push_str(&callers.join("\n"));
+    out.push_str(&format!("\n{scope}"));
     Ok(out)
 }
 
@@ -163,15 +175,22 @@ pub fn tool_trace_callees(args: &Value) -> Result<String> {
         .unwrap_or(true);
 
     let backend = prism.backend().context("not initialized")?;
-    let callees = backend.callees_of_filtered(symbol_id, include_tests)?;
+    let mut callees = backend.callees_of_filtered(symbol_id, include_tests)?;
+    let (cross, groups) = neighbors(prism.root(), &[symbol_id.to_owned()], true, 1, backend)?;
+    let scope = coverage(groups);
+    callees.extend(cross);
     if callees.is_empty() {
         let suffix = if include_tests {
             String::new()
         } else {
             " (excluding tests)".to_string()
         };
-        return Ok(format!("No callees found for '{}'{}", symbol_id, suffix));
+        return Ok(format!(
+            "No callees found for '{}'{}\n{scope}",
+            symbol_id, suffix
+        ));
     }
+    callees.push(scope);
     Ok(callees.join("\n"))
 }
 
@@ -209,8 +228,13 @@ pub fn tool_transitive_impact(args: &Value) -> Result<String> {
         }
     }
 
-    if impacted.is_empty() {
-        return Ok(format!("No symbols affected by changes to '{}'", symbol_id));
+    let (cross, groups) = neighbors(prism.root(), &ids_to_query, false, depth, backend)?;
+    let scope = coverage(groups);
+    if impacted.is_empty() && cross.is_empty() {
+        return Ok(format!(
+            "No affected symbols detected for '{}' within depth {depth}.\n{scope}",
+            symbol_id
+        ));
     }
 
     let mut out = String::new();
@@ -228,9 +252,14 @@ pub fn tool_transitive_impact(args: &Value) -> Result<String> {
             siblings.len()
         ));
     }
+    for remote in cross {
+        out.push_str(&remote);
+        out.push('\n');
+    }
     for row in &impacted {
         out.push_str(&format!("{} {} ({})\n", row.kind, row.name, row.file));
     }
+    out.push_str(&scope);
     Ok(out)
 }
 

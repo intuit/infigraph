@@ -965,3 +965,72 @@ fn test_learned_resolves_interface_dispatch() {
         "should NOT resolve to WalletPaymentProcessor"
     );
 }
+
+#[test]
+fn replay_scip_correction_during_local_indexing() {
+    use protobuf::Message;
+    use scip::types::{Document, Index, Occurrence, SymbolRole};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let caller = root.join("caller.py");
+    let source = "from wrong import choose\n\ndef run():\n    return choose()\n";
+    std::fs::write(&caller, source).unwrap();
+    std::fs::write(root.join("wrong.py"), "def choose():\n    return 1\n").unwrap();
+    std::fs::write(
+        root.join("right.py"),
+        "class Choice:\n    def choose(self):\n        return 2\n",
+    )
+    .unwrap();
+    let mut db = infigraph_core::Infigraph::open(&root, bundled_registry().unwrap()).unwrap();
+    db.init().unwrap();
+    db.index().unwrap();
+    let callers = |id| db.backend().unwrap().callers_of(id).unwrap().len();
+    assert_eq!(callers("wrong.py::choose"), 1);
+    let doc = |file: &str, line, col, roles| Document {
+        relative_path: file.into(),
+        occurrences: vec![Occurrence {
+            range: vec![line, col, line, col + 6],
+            symbol: "scip-test npm test 1.0.0 `right.py`/choose#".into(),
+            symbol_roles: roles,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let index = Index {
+        documents: vec![
+            doc("right.py", 1, 8, SymbolRole::Definition as i32),
+            doc("caller.py", 3, 11, 0),
+        ],
+        ..Default::default()
+    };
+    let path = root.join("index.scip");
+    std::fs::write(&path, index.write_to_bytes().unwrap()).unwrap();
+    let stats =
+        infigraph_core::scip::import_scip_index(&path, db.store().unwrap(), Some(&root)).unwrap();
+    assert_eq!(stats.corrections_learned, 1);
+    let reindex = || {
+        db.index_files(std::slice::from_ref(&caller))
+            .unwrap()
+            .resolve_stats
+            .learned_resolved
+    };
+    assert_eq!(reindex(), 1);
+    assert_eq!(callers("right.py::Choice::choose"), 1);
+    assert_eq!(callers("wrong.py::choose"), 0);
+    std::fs::write(root.join("third.py"), "def choose():\n    return 3\n").unwrap();
+    std::fs::write(&caller, source.replace("wrong", "third")).unwrap();
+    assert_eq!(db.index().unwrap().resolve_stats.learned_resolved, 0);
+    assert_eq!(callers("third.py::choose"), 1);
+    std::fs::write(&caller, source).unwrap();
+    assert_eq!(db.index().unwrap().resolve_stats.learned_resolved, 1);
+    std::fs::write(
+        &caller,
+        format!("{source}\ndef other():\n    return choose()\n"),
+    )
+    .unwrap();
+    assert_eq!(reindex(), 0);
+    std::fs::write(&caller, source).unwrap();
+    std::fs::write(root.join("right.py"), "def renamed():\n    pass\n").unwrap();
+    assert_eq!(db.index().unwrap().resolve_stats.learned_resolved, 0);
+    assert_eq!(callers("wrong.py::choose"), 1);
+}

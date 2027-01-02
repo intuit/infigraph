@@ -35,12 +35,41 @@ pub fn chunk_document(
     hash: &str,
     strategy: ChunkStrategy,
 ) -> Vec<Chunk> {
-    match strategy {
+    let split = |doc: &ExtractedDoc| match strategy {
         ChunkStrategy::HeadingBounded => chunk_by_headings(doc, file, hash),
         ChunkStrategy::FixedToken { size, overlap } => {
             chunk_by_tokens(doc, file, hash, size, overlap)
         }
+    };
+    if doc.format != crate::extract::DocFormat::Pdf || doc.page_count.is_none() {
+        return split(doc);
     }
+
+    // A form feed preserves blank pages without changing the public document type.
+    let mut chunks = Vec::new();
+    let mut offset = 0;
+    let mut page = ExtractedDoc {
+        file: file.into(),
+        content_hash: hash.into(),
+        title: None,
+        format: doc.format,
+        text: String::new(),
+        page_count: None,
+    };
+    for (number, text) in doc.text.split('\x0c').enumerate() {
+        page.text.clear();
+        page.text.push_str(text);
+        for mut chunk in split(&page) {
+            chunk.index = chunks.len();
+            chunk.id = format!("{file}::chunk_{}", chunk.index);
+            chunk.page = Some(number + 1);
+            chunk.start_offset += offset;
+            chunk.end_offset += offset;
+            chunks.push(chunk);
+        }
+        offset += text.len() + 1;
+    }
+    chunks
 }
 
 const MAX_SECTION_TOKENS: usize = 512;

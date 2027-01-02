@@ -4,7 +4,7 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { execSync } = require("child_process");
+const { execSync, execFileSync } = require("child_process");
 
 const VERSION = require("./package.json").version;
 
@@ -37,8 +37,6 @@ if (fs.existsSync(infigraphBin)) {
     });
     if (out.includes(VERSION)) {
       console.log(`[infigraph] v${VERSION} already installed`);
-      registerMcp();
-      runMigration();
       process.exit(0);
     }
   } catch (_) {}
@@ -55,8 +53,6 @@ if (platformPkg) {
       copyDirSync(srcBin, binDir);
       setPermissions();
       if (verifyInstall()) {
-        registerMcp();
-        runMigration();
         process.exit(0);
       }
     }
@@ -86,7 +82,7 @@ const tmpArchive = path.join(tmpDir, archiveName);
 console.log(`[infigraph] Downloading v${VERSION} for ${platform.target}...`);
 
 try {
-  execSync(`curl -fSL --retry 3 "${url}" -o "${tmpArchive}"`, {
+  execFileSync("curl", ["-fSL", "--retry", "3", url, "-o", tmpArchive], {
     stdio: ["pipe", "pipe", "inherit"],
     timeout: 120000,
   });
@@ -97,6 +93,9 @@ try {
   process.exit(1);
 }
 
+execFileSync("gh", ["attestation", "verify", tmpArchive, "--repo", "intuit/infigraph",
+  "--source-ref", `refs/tags/v${VERSION}`, "--signer-workflow", "intuit/infigraph/.github/workflows/release.yml"],
+  { stdio: "inherit" });
 console.log("[infigraph] Extracting...");
 fs.mkdirSync(binDir, { recursive: true });
 
@@ -118,8 +117,6 @@ try {
 setPermissions();
 verifyInstall();
 cleanup(tmpDir);
-registerMcp();
-runMigration();
 
 // --- Helpers ---
 
@@ -147,20 +144,6 @@ function verifyInstall() {
 function cleanup(dir) {
   try {
     fs.rmSync(dir, { recursive: true, force: true });
-  } catch (_) {}
-}
-
-function registerMcp() {
-  try {
-    execSync(`"${infigraphBin}" install`, { stdio: "inherit", timeout: 15000 });
-  } catch (e) {
-    console.error(`[infigraph] MCP registration failed: ${e.message}`);
-  }
-}
-
-function runMigration() {
-  try {
-    require("./migrate.js");
   } catch (_) {}
 }
 

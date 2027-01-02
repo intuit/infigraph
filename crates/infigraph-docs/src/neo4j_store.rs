@@ -236,14 +236,9 @@ impl DocBackend for Neo4jDocStore {
         base_url: &str,
         space_key: &str,
     ) -> Result<()> {
-        let q = query("MATCH (s:Source {id: $id}) DETACH DELETE s").param("id", id.to_string());
-        let _ = self.block_on(self.graph.run(q));
-
         let q = query(
-            "CREATE (s:Source { \
-               id: $id, source_type: $source_type, base_url: $base_url, \
-               space_key: $space_key, last_synced: $last_synced \
-             })",
+            "MERGE (s:Source {id: $id}) SET s.source_type = $source_type, s.base_url = $base_url, \
+             s.space_key = $space_key, s.last_synced = $last_synced",
         )
         .param("id", id.to_string())
         .param("source_type", source_type.to_string())

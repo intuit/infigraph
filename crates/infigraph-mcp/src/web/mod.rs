@@ -113,12 +113,16 @@ fn bind_addr(env_var: &str, port: u16) -> String {
 
 /// Start the web UI server on the given port. Runs in a background thread.
 ///
-/// Binds to loopback (`127.0.0.1`) by default so the unauthenticated Web UI/API
-/// (including `/api/query`, which runs raw Cypher) is not reachable from other
-/// hosts on the network. Set `INFIGRAPH_UI_BIND` to override the bind address
-/// (e.g. `0.0.0.0`) when intentionally exposing the UI.
+/// The unauthenticated UI and its query endpoint are loopback-only.
 pub fn start_ui_server(port: u16) -> bool {
     let addr = bind_addr("INFIGRAPH_UI_BIND", port);
+    if !addr
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.ip().is_loopback())
+    {
+        eprintln!("UI requires a numeric loopback address");
+        return false;
+    }
     // Pre-check: try binding before spawning thread so caller knows outcome
     let server = match Server::http(&addr) {
         Ok(s) => s,
@@ -208,8 +212,21 @@ pub fn start_mcp_http_server(port: u16, is_primary: bool, health_path: &str) -> 
             }
 
             if method == "POST" && route == "/webhook/reindex" {
+                if !std::env::var("WEBHOOK_SECRET").is_ok_and(|k| !k.trim().is_empty()) {
+                    let _ = request
+                        .respond(serve_json_status(401, json!({"error":"Webhook disabled"})));
+                    continue;
+                }
                 let resp = handle_webhook_reindex(&mut request);
                 let _ = request.respond(resp);
+                continue;
+            }
+
+            if !check_auth(&request) {
+                let _ = request.respond(serve_json_status(
+                    401,
+                    json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32000, "message": "Unauthorized"}}),
+                ));
                 continue;
             }
 
@@ -226,17 +243,8 @@ pub fn start_mcp_http_server(port: u16, is_primary: bool, health_path: &str) -> 
                 continue;
             }
 
-            if !check_auth(&request) {
-                let _ = request.respond(serve_json_status(
-                    401,
-                    json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32000, "message": "Unauthorized"}}),
-                ));
-                continue;
-            }
-
             let response = match (method.as_str(), route) {
                 ("POST", "/tools/mcp") => handle_mcp_post(&mut request, is_primary),
-                ("OPTIONS", _) => handle_cors_preflight(),
                 _ => serve_json_status(
                     404,
                     json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32000, "message": "Not found"}}),
@@ -284,9 +292,11 @@ fn handle_mcp_post(
 }
 
 fn check_auth(request: &tiny_http::Request) -> bool {
-    let key = std::env::var("INFIGRAPH_API_KEY").ok();
+    let key = std::env::var("INFIGRAPH_API_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty());
     match key {
-        None => true,
+        None => false,
         Some(k) => request.headers().iter().any(|h| {
             let field: &str = h.field.as_str().as_str();
             field.eq_ignore_ascii_case("authorization")
@@ -295,31 +305,13 @@ fn check_auth(request: &tiny_http::Request) -> bool {
     }
 }
 
-fn handle_cors_preflight() -> Response<std::io::Cursor<Vec<u8>>> {
-    let data = Vec::new();
-    let h1 = Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap();
-    let h2 = Header::from_bytes("Access-Control-Allow-Methods", "POST, GET, OPTIONS").unwrap();
-    let h3 = Header::from_bytes(
-        "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, MCP-Session-Id",
-    )
-    .unwrap();
-    Response::from_data(data)
-        .with_status_code(204)
-        .with_header(h1)
-        .with_header(h2)
-        .with_header(h3)
-}
-
 fn serve_json_status(status: u16, value: Value) -> Response<std::io::Cursor<Vec<u8>>> {
     let body = serde_json::to_string(&value).unwrap_or_default();
     let data = body.into_bytes();
     let ct = Header::from_bytes("Content-Type", "application/json").unwrap();
-    let cors = Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap();
     Response::from_data(data)
         .with_status_code(status)
         .with_header(ct)
-        .with_header(cors)
 }
 
 fn serve_html(body: &str, content_type: &str) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -332,8 +324,7 @@ fn serve_json(value: Value) -> Response<std::io::Cursor<Vec<u8>>> {
     let body = serde_json::to_string(&value).unwrap_or_default();
     let data = body.into_bytes();
     let ct = Header::from_bytes("Content-Type", "application/json").unwrap();
-    let cors = Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap();
-    Response::from_data(data).with_header(ct).with_header(cors)
+    Response::from_data(data).with_header(ct)
 }
 
 fn handle_api_post(
@@ -834,7 +825,7 @@ mod tests {
     fn test_webhook_post_valid_returns_200_accepted() {
         let _guard = TEST_LOCK.lock().unwrap();
         unsafe {
-            std::env::remove_var("WEBHOOK_SECRET");
+            std::env::set_var("WEBHOOK_SECRET", "test");
         }
         REINDEXING.store(false, Ordering::SeqCst);
         let port = free_port();
@@ -843,7 +834,15 @@ mod tests {
         thread::sleep(std::time::Duration::from_millis(100));
 
         let body = push_event("test-repo", "refs/heads/main", "main");
-        let (status, resp_body) = http_post(port, "/webhook/reindex", &body, &[]);
+        let (status, resp_body) = http_post(
+            port,
+            "/webhook/reindex",
+            &body,
+            &[("X-Hub-Signature-256", &compute_hmac("test", &body))],
+        );
+        unsafe {
+            std::env::remove_var("WEBHOOK_SECRET");
+        }
         assert_eq!(status, 200);
         assert!(resp_body.contains("accepted"), "body: {}", resp_body);
         assert!(resp_body.contains("test-repo"), "body: {}", resp_body);
@@ -884,14 +883,33 @@ mod tests {
     #[test]
     fn test_webhook_status_endpoint() {
         let _guard = TEST_LOCK.lock().unwrap();
+        unsafe {
+            std::env::remove_var("INFIGRAPH_API_KEY");
+            std::env::remove_var("WEBHOOK_SECRET");
+        }
         let port = free_port();
         set_ready(true);
         assert!(start_mcp_http_server(port, false, "/health"));
         thread::sleep(std::time::Duration::from_millis(100));
 
         let (status, body) = http_get(port, "/webhook/status");
-        assert_eq!(status, 200);
-        assert!(body.contains("reindexing"), "body: {}", body);
+        assert_eq!(status, 401, "body: {}", body);
+        assert_eq!(http_post(port, "/webhook/reindex", "{}", &[]).0, 401);
+        assert_eq!(http_post(port, "/tools/mcp", "{}", &[]).0, 401);
+        unsafe {
+            std::env::set_var("INFIGRAPH_API_KEY", "test");
+        }
+        assert_eq!(
+            http_post(port, "/ready", "{}", &[("Authorization", "Bearer wrong")]).0,
+            401
+        );
+        assert_eq!(
+            http_post(port, "/ready", "{}", &[("Authorization", "Bearer test")]).0,
+            200
+        );
+        unsafe {
+            std::env::remove_var("INFIGRAPH_API_KEY");
+        }
     }
 
     #[test]
@@ -946,7 +964,7 @@ mod tests {
     fn test_reindexing_flag_cleared_after_spawn() {
         let _guard = TEST_LOCK.lock().unwrap();
         unsafe {
-            std::env::remove_var("WEBHOOK_SECRET");
+            std::env::set_var("WEBHOOK_SECRET", "test");
         }
         REINDEXING.store(false, Ordering::SeqCst);
         let port = free_port();
@@ -955,7 +973,15 @@ mod tests {
         thread::sleep(std::time::Duration::from_millis(100));
 
         let body = push_event("nonexistent-repo", "refs/heads/main", "main");
-        let (status, _) = http_post(port, "/webhook/reindex", &body, &[]);
+        let (status, _) = http_post(
+            port,
+            "/webhook/reindex",
+            &body,
+            &[("X-Hub-Signature-256", &compute_hmac("test", &body))],
+        );
+        unsafe {
+            std::env::remove_var("WEBHOOK_SECRET");
+        }
         assert_eq!(status, 200);
 
         // Background thread should fail fast (no binary/repo) and clear flag

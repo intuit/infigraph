@@ -20,10 +20,18 @@
 (union_type_definition
   (name) @class.name) @class.def
 
-; === GraphQL Query/Mutation/Subscription fields as routes ===
+(scalar_type_definition (name) @class.name) @class.def
+(directive_definition (name) @class.name) @class.def
 
-; Field definitions inside any type (Query, Mutation, Subscription fields)
-(object_type_definition
-  (fields_definition
-    (field_definition
-      (name) @method.name) @method.def))
+[(object_type_definition
+   (name) @owner
+   (fields_definition (field_definition (name) @method.name) @method.def))
+ (interface_type_definition
+   (name) @owner
+   (fields_definition (field_definition (name) @method.name) @method.def))
+ (input_object_type_definition
+   (name) @owner
+   (input_fields_definition (input_value_definition (name) @var.name) @var.def))
+ (enum_type_definition
+   (name) @owner
+   (enum_values_definition (enum_value_definition (enum_value (name) @var.name)) @var.def))]

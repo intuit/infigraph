@@ -11,6 +11,9 @@ use anyhow::Result;
 pub struct LearnedPattern {
     /// File where the call occurs (relative path).
     pub source_file: String,
+    /// Caller extraction fingerprint at SCIP import. Legacy entries lack this evidence.
+    #[serde(default)]
+    pub source_hash: Option<String>,
     /// Name of the called function/method.
     pub call_name: String,
     /// Correct target file (relative path).
@@ -62,9 +65,8 @@ impl LearnedStore {
 
     /// Record a correction: SCIP resolved a call differently than tree-sitter.
     ///
-    /// If a pattern for the same (source_file, call_name) already exists its
-    /// confidence is bumped by 0.1 (capped at 1.0). Otherwise a new pattern
-    /// is created with confidence 0.5.
+    /// A new pattern starts at 0.5. Agreement adds 0.1 up to 1.0.
+    /// Conflicting evidence resets confidence below the replay threshold.
     pub fn record_correction(
         &mut self,
         source_file: &str,
@@ -72,18 +74,43 @@ impl LearnedStore {
         resolved_to_file: &str,
         resolved_to_symbol: &str,
     ) {
+        self.record_for_snapshot(
+            source_file,
+            call_name,
+            resolved_to_file,
+            resolved_to_symbol,
+            None,
+        );
+    }
+
+    pub(crate) fn record_for_snapshot(
+        &mut self,
+        source_file: &str,
+        call_name: &str,
+        resolved_to_file: &str,
+        resolved_to_symbol: &str,
+        source_hash: Option<String>,
+    ) {
         if let Some(existing) = self
             .patterns
             .iter_mut()
             .find(|p| p.source_file == source_file && p.call_name == call_name)
         {
+            let agrees = existing.resolved_to_file == resolved_to_file
+                && existing.resolved_to_symbol == resolved_to_symbol;
+            existing.source_hash = source_hash;
             existing.resolved_to_file = resolved_to_file.to_string();
             existing.resolved_to_symbol = resolved_to_symbol.to_string();
-            existing.confidence = (existing.confidence + 0.1).min(1.0);
+            existing.confidence = if agrees {
+                (existing.confidence + 0.1).min(1.0)
+            } else {
+                0.0
+            };
             existing.last_updated = epoch_now();
         } else {
             self.patterns.push(LearnedPattern {
                 source_file: source_file.to_string(),
+                source_hash,
                 call_name: call_name.to_string(),
                 resolved_to_file: resolved_to_file.to_string(),
                 resolved_to_symbol: resolved_to_symbol.to_string(),
@@ -182,6 +209,21 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_target_requires_new_evidence() {
+        let mut store = LearnedStore::default();
+        store.record_correction("a.py", "foo", "b.py", "b.py::A::foo");
+        store.record_correction("a.py", "foo", "b.py", "b.py::B::foo");
+        for _ in 0..3 {
+            assert!(store.lookup("a.py", "foo").is_none());
+            store.record_correction("a.py", "foo", "b.py", "b.py::B::foo");
+        }
+        assert_eq!(
+            store.lookup("a.py", "foo").unwrap().resolved_to_symbol,
+            "b.py::B::foo"
+        );
+    }
+
+    #[test]
     fn test_confidence_caps_at_one() {
         let mut store = LearnedStore::default();
         for _ in 0..20 {
@@ -196,6 +238,7 @@ mod tests {
         let mut store = LearnedStore::default();
         store.patterns.push(LearnedPattern {
             source_file: "a.py".into(),
+            source_hash: None,
             call_name: "foo".into(),
             resolved_to_file: "b.py".into(),
             resolved_to_symbol: "b.py::foo".into(),

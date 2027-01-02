@@ -79,6 +79,10 @@ pub fn import_scip_index(
         .map(crate::learned::LearnedStore::load)
         .unwrap_or_default();
 
+    let fingerprints = project_root
+        .and_then(|_| store.get_file_hashes().ok())
+        .unwrap_or_default();
+
     // Pre-load existing CALLS edges from tree-sitter resolution.
     // Used to detect when SCIP resolves differently (= a correction to learn from).
     let mut existing_calls: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
@@ -410,15 +414,13 @@ pub fn import_scip_index(
                 continue;
             };
 
-            let target_id = if let Some((tfile, tname)) = scip_sym_to_file_name.get(&occ.symbol) {
-                file_name_to_ids
-                    .get(&(tfile.clone(), tname.clone()))
-                    .and_then(|ids| ids.first())
-                    .cloned()
-            } else {
-                None
+            let Some(key) = scip_sym_to_file_name.get(&occ.symbol) else {
+                continue;
             };
-            let Some(target_id) = target_id else {
+            let Some(ids) = file_name_to_ids.get(key) else {
+                continue;
+            };
+            let Some(target_id) = ids.first().cloned() else {
                 continue;
             };
 
@@ -429,25 +431,20 @@ pub fn import_scip_index(
             // Detect SCIP correction: if tree-sitter had a CALLS edge from
             // container_id to a *different* target for the same call name,
             // SCIP is overriding it — record as a learned pattern.
-            if project_root.is_some() {
+            if project_root.is_some() && ids.len() == 1 && file != &key.0 {
                 if let Some(existing_targets) = existing_calls.get(&container_id) {
                     let call_name = target_id.rsplit("::").next().unwrap_or(&target_id);
-                    let target_file = target_id
-                        .rsplit("::")
-                        .nth(1)
-                        .or_else(|| target_id.split("::").next())
-                        .unwrap_or(&target_id);
                     let ts_had_different = existing_targets.iter().any(|ts_tgt| {
                         ts_tgt != &target_id
                             && ts_tgt.rsplit("::").next().unwrap_or(ts_tgt) == call_name
                     });
                     if ts_had_different {
-                        let source_file = container_id.split("::").next().unwrap_or(&container_id);
-                        learned_store.record_correction(
-                            source_file,
+                        learned_store.record_for_snapshot(
+                            file,
                             call_name,
-                            target_file,
+                            &key.0,
                             &target_id,
+                            fingerprints.get(file).cloned(),
                         );
                         stats.corrections_learned += 1;
                     }

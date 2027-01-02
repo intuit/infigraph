@@ -8,9 +8,9 @@
 [![Rust](https://img.shields.io/badge/Rust-1.70%2B-orange)](https://www.rust-lang.org/)
 [![GitHub Release](https://img.shields.io/github/v/release/intuit/infigraph?sort=semver)](https://github.com/intuit/infigraph/releases)
 
-**AST-powered code intelligence engine.** Indexes codebases into a persistent knowledge graph with full Cypher queries, hybrid semantic search, cross-file call resolution, and **62 programming languages**.
+**AST-powered code intelligence engine.** Indexes codebases into a persistent knowledge graph with full Cypher queries, hybrid semantic search, cross-file call resolution, and multiple languages.
 
-Built in Rust. Zero LLM dependency. Runs locally. No API keys. No network calls.
+Built in Rust. Zero LLM dependency. Runs locally. Local queries require no cloud API key.
 
 ---
 
@@ -22,15 +22,16 @@ Built in Rust. Zero LLM dependency. Runs locally. No API keys. No network calls.
 - [Key Highlights](#key-highlights) — Core capabilities at a glance
 - [Quick Start](#quick-start) — Install and run in 2 minutes
 - [How It Works](#how-it-works) — Integration with AI coding agents
-- [Offline-First Design](#offline-first-design) — No APIs, no network calls
+- [Offline-First Design](#offline-first-design) — Local defaults and network options
 - [Remote MCP (HTTP Transport)](#remote-mcp-http-transport) — Serve as team-wide remote MCP
 - [Multi-Repo Remote Mode](#multi-repo-remote-mode) — Neo4j + Postgres for 30+ repo indexing
 - [Webhook Auto-Reindex](#webhook-auto-reindex) — Auto-reindex on PR merge via GitHub webhook
 - [Installation](#installation) — Setup for all platforms
 - [Usage Examples](#usage-examples) — CLI commands, Web UI, tasks
 - [Context Compression](#context-compression) — Levels, config, and optional kompress
+- [Feature guides](#feature-guides) — Learning, LM2, Docling and cross-repository links
 - [Features & Architecture](#features--architecture) — Full capabilities list
-- [Supported Languages (62)](#supported-languages-62) — All 62 languages
+- [Supported Languages](#supported-languages) — Language list
 - [Contributing](#contributing) — Build from source, add languages, contribute
 - [License](#license)
 
@@ -68,7 +69,7 @@ The market has two categories of solutions — neither solves this:
 |---------|-------------|------------|-----------|
 | **Local-first operation** | ❌ | ✅ | ✅ |
 | **Persistent knowledge graph** | ❌ | ❌ | ✅ |
-| **62 language support** | ❌ | ❌ | ✅ |
+| **Multi-language support** | ❌ | ❌ | ✅ |
 | **AI agent integration** (MCP) | Limited | ❌ | ✅ |
 | **Offline operation** | ❌ | ✅ | ✅ |
 | **No external APIs** | ❌ | ✅ | ✅ |
@@ -84,7 +85,7 @@ The market has two categories of solutions — neither solves this:
 Infigraph builds a **persistent knowledge graph** of your codebase before the agent runs. Structural questions that would cost hundreds of tokens to answer with raw file reads now resolve in milliseconds:
 
 ```
-Source Code (62 languages)
+Source Code (multiple languages)
     ↓
 Infigraph Index (one-time, < 1min for most projects)
     ↓
@@ -101,10 +102,10 @@ Examples:
 ---
 
 ## Key Highlights
-- **62 Languages:** Tree-sitter parsing for 62 languages + ANTLR grammar plugins for custom DSLs. Zero config.
+- **Language support:** Tree-sitter parsing for multiple languages + ANTLR grammar plugins for custom DSLs. Zero config.
 - **Graph Database:** Full Cypher queries on your codebase — WITH, OPTIONAL MATCH, variable-length paths.
 - **Semantic Search:** BM25 + Model2Vec hybrid search. Finds "retry logic" even if the function isn't named retry.
-- **SCIP Integration:** Auto-downloads compiler-grade indexers (TypeScript, Python, Java, Go, Rust, C#, Ruby, Scala). Falls back to lsp-to-scip bridge for 14+ more languages.
+- **SCIP Integration:** With explicit opt-in, downloads compiler-grade indexers (TypeScript, Python, Java, Go, Rust, C#, Ruby, Scala). Falls back to lsp-to-scip bridge for 14+ more languages.
 - **Cross-File Resolution:** Import-aware call resolution links function calls to actual definitions across files.
 - **HTTP Route-Aware:** Maps your API surface across 22 frameworks (Flask, Express, Spring, Actix, Phoenix, Rails, etc.).
 - **Multi-Repo/Microservice:** Group repos, cross-repo Cypher queries, HTTP contract extraction, cross-service dependency detection.
@@ -140,17 +141,15 @@ Examples:
 
 ## Quick Start
 
-### Install (one-liner)
+### Install from a reviewed checkout
 
-**macOS / Linux:**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/intuit/infigraph/main/install.sh | bash
+cargo build --locked --release -p infigraph-cli -p infigraph-mcp
+export PATH="$PWD/target/release:$PATH"
+infigraph install --agent codex
 ```
 
-**Windows (PowerShell):**
-```powershell
-iwr https://raw.githubusercontent.com/intuit/infigraph/main/install.ps1 -UseBasicParsing | iex
-```
+Choose your own agent or skip registration for CLI use. See [Installation](#installation).
 
 ### Index your project
 ```bash
@@ -166,24 +165,15 @@ infigraph index
 "What's the architecture of this project?"
 ```
 
-Infigraph auto-indexes on first query. No manual setup needed for Claude Code, Cursor, or other AI agents with MCP support.
+After registration, restart your agent to load the MCP tools.
 
 ---
 
 ## How It Works
 
-### With Claude Code (Recommended)
-After install, start using Claude Code normally. Infigraph indexes your project automatically and transparently:
+### With an MCP client
 
-```
-> You: "Search for authentication logic"
-> Claude: [Scans via Infigraph, returns precise results with 60-80% fewer tokens]
-```
-
-No CLI commands. No separate indexing step. Just ask.
-
-### With Other AI Agents
-Any agent with MCP support (Cursor, VS Code + Copilot, Windsurf, etc.) gets 69 Infigraph tools automatically after `infigraph install`.
+The agent can search the graph and trace calls. Check source and tests before treating a missing edge as evidence of safety. Grouped HTTP inference can miss dynamic routes, messaging and runtime dispatch.
 
 ### Manual CLI (Optional)
 ```bash
@@ -198,28 +188,11 @@ infigraph impact "auth.py::authenticate"   # Blast radius
 
 ## Offline-First Design
 
-Infigraph is **built for offline operation** — everything runs locally, no cloud APIs or network access needed. The ML embedding model (`potion-base-8M`, 29MB) is bundled in this repository for immediate use without additional downloads.
-
-This means:
-- Semantic search works out of the box after cloning
-- No external dependencies or API keys required
-- Your codebase never leaves your machine
-- Works on air-gapped systems
+Local indexing and search can run with a preinstalled model or use `index --no-embed`. Automatic update checks, CLI SCIP downloads and optional compression model downloads require separate opt-ins (`INFIGRAPH_CHECK_UPDATES=1`, `INFIGRAPH_AUTO_SCIP=1`, `INFIGRAPH_DOWNLOAD_MODELS=1`). SCIP may execute external tools. Installation, explicit downloads, remote services and your agent can use the network. Use network controls for an enforced offline environment.
 
 ## Remote MCP (HTTP Transport)
 
-Serve Infigraph as a **remote MCP server** over HTTP, giving your entire team access to the code intelligence graph without local setup.
-
-```bash
-# Start a loopback-only HTTP server (default port 8642)
-infigraph-mcp --serve
-
-# Intentionally expose the HTTP server with a custom port + API key auth
-INFIGRAPH_MCP_BIND=0.0.0.0 INFIGRAPH_API_KEY=your-secret infigraph-mcp --serve --mcp-port=9000
-
-# Combine with stdio MCP (serve both transports)
-infigraph-mcp --mcp --serve
-```
+Prefer local stdio. HTTP requires a nonblank API key. Set `INFIGRAPH_API_KEY` from a secret store before running `infigraph-mcp --serve`. Keep the listener on loopback. A shared key provides no per-repository entitlements or TLS.
 
 ### Connect from Claude Code
 
@@ -230,7 +203,7 @@ Add to `~/.claude.json` or project `.claude/settings.json`:
   "mcpServers": {
     "infigraph": {
       "type": "url",
-      "url": "http://<server>:8642/tools/mcp",
+      "url": "http://127.0.0.1:8642/tools/mcp",
       "headers": {
         "Authorization": "Bearer your-secret"
       }
@@ -248,9 +221,34 @@ Add to `~/.claude.json` or project `.claude/settings.json`:
 
 ### Auth
 
-Set `INFIGRAPH_API_KEY` on the server. Clients send `Authorization: Bearer <key>`. If no key is set, the server is open.
+Set `INFIGRAPH_API_KEY` on the server. Clients send `Authorization: Bearer <key>`. The health endpoint is public.
 
 ---
+
+## Cross-repository MCP tools
+
+See [cross-repository dependencies](docs/GROUP-DEPENDENCIES.md) for Flask HTTP routes, MCP tools, KafkaJS and Python topics, group refresh and multi-hop impact. After upgrading, run normal indexing on existing Python projects before checking links or verifying answers. See [remote retrieval and payload verification](docs/LOCAL-LEARNING.md#remote-retrieval).
+
+Index the client and server repositories separately and add them to the same group. No tool map or additional service configuration is needed. For example, from a directory containing both indexed repos:
+
+```bash
+infigraph group create workspace
+infigraph group add workspace client
+infigraph group add workspace server
+infigraph group deps workspace
+```
+
+Use `group_deps` for a summary, `trace_callees` on the client function, or `trace_callers` and `transitive_impact` on the provider symbol. Infigraph refreshes inferred links on demand. Index new or renamed symbols before querying. The `infigraph-api workspace` diagnostic binary reports registration and call lines, ambiguous names and unresolved sites.
+
+A Python `session.call_tool("lookup", {})` or JavaScript `client.callTool({name: "lookup"})` can match an indexed `@mcp.tool(name="lookup")` or `server.registerTool("lookup", ...)`. The linker resolves literal names, supported constant expressions and recognizable JSON-RPC wrappers. It matches exact tool names. For files with multiple transports, Infigraph follows JavaScript and TypeScript client connections and Python session streams at each call. Calls on the same line can use different servers. If the client cannot be tied to a single transport in a multi-transport file, the linker leaves the call unresolved.
+
+For stdio, Infigraph compares the command, `uvx` or `npx` package with the provider's `pyproject.toml` or `package.json`. It can also use matching environment examples in the root README and documented pip VCS installation subdirectories. For Streamable HTTP and SSE, the linker matches the scheme, host, port and path against published endpoints from `server.json`, package documentation or explicit endpoint declarations. The match ignores query strings, fragments and trailing slashes. Graph output identifies the transport and host without printing URL paths or query parameters.
+
+The links are inferred from source, including defaults, generated wrapper metadata and documented examples. A deployment can override these values. The linker does not run server commands, inspect live environment variables or contact remote endpoints. A nested Python handler without its own symbol uses the enclosing registration function and the tool's registration line.
+
+Rebuild older JS/TS indexes once with `infigraph index --full` to distinguish inline tool callbacks and handler factory expressions. For example, `src/server.ts::mcp:lookup` targets the callback for `lookup`. For a constant registration key, the symbol uses the identifier. Older indexes can fall back to the enclosing function. A factory symbol points to the binding expression, which can wrap an imported implementation.
+
+Local and Neo4j groups both need the indexed source checkouts available to the Infigraph process. Neo4j queries use the group's repository namespaces and read the current graph directly. No dependency mapping file is required.
 
 ## Multi-Repo Remote Mode
 
@@ -285,51 +283,11 @@ infigraph install
 
 Works on macOS, Windows, and Linux. Requires [Rust](https://rustup.rs/), `cmake` and OpenSSL (see [System Requirements](#system-requirements)).
 
-### macOS / Linux (one-liner)
+### Release installers and updates
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/intuit/infigraph/main/install.sh | bash
-```
+Use a reviewed copy of `install.sh` or `install.ps1`. Downloaded native release archives require GitHub CLI provenance verification. Older unsigned archives fail verification. For local builds use the build steps above. Register agents explicitly after installation.
 
-This:
-- Downloads pre-built binaries from GitHub releases (if available)
-- Falls back to cloning + `cargo build --release` (installs Rust if needed)
-- Adds `infigraph`, `infigraph-mcp`, and `lsp-to-scip` to `~/.local/bin`
-- Registers MCP server for all 11 AI coding agents
-- Writes primary search instructions to `~/.claude/CLAUDE.md`
-
-> **System dependencies:** `cmake` and OpenSSL are required to build the graph database.
-> Install before building: `brew install cmake openssl@3` (macOS) or `sudo apt install cmake libssl-dev` (Linux).
-> On macOS, point the build at Homebrew's OpenSSL: `export OPENSSL_DIR="$(brew --prefix openssl@3)"` before `cargo build`.
-
-### Windows
-
-Run this single command from **PowerShell**:
-
-```powershell
-iwr https://raw.githubusercontent.com/intuit/infigraph/main/install.ps1 -UseBasicParsing | iex
-```
-
-This downloads and runs the full installer — which fetches the pre-built binary and registers the MCP server.
-
-## Update
-
-Re-run the installer to pull latest and rebuild:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/intuit/infigraph/main/install.sh | bash
-```
-
-Or if building manually:
-
-```bash
-cd /path/to/infigraph && git pull && cargo build --release
-infigraph update
-```
-
-`infigraph update` re-registers MCP server paths and refreshes CLAUDE.md instructions.
-
-Infigraph also checks for updates in the background (once per 24h) and prints a hint when a newer version is available.
+`infigraph update` verifies the release before replacing binaries. Review existing hooks and settings separately.
 
 ## Uninstall
 
@@ -641,17 +599,14 @@ What it does:
 
 ## Setup as Primary Search
 
-After install, register Infigraph as the primary search engine for all AI coding agents:
+Bare `infigraph install` prepares bundled models. Repeat `--agent NAME` to select clients or use `--all-agents`. Use `infigraph install --help` to review additional options.
 
-```bash
-infigraph install
-```
+- `--instructions` writes global agent instructions.
+- `--hooks` enables enforcement that can block raw search and modifies permissions.
+- `--session-hooks` enables Claude session capture, which can process transcripts.
+- Use `infigraph init` for explicit project setup. Automatic project instruction updates require `INFIGRAPH_PROJECT_INSTRUCTIONS=1`.
 
-This does four things:
-1. **Registers `infigraph-mcp`** as an MCP server for 11 agents: Claude Code, Cursor, VS Code, Codex, Gemini CLI, Zed, OpenCode, Aider, Windsurf, Kiro, GitHub Copilot
-2. **Writes primary search instructions** to `~/.claude/CLAUDE.md` so AI agents prefer Infigraph over raw grep/glob
-3. **Installs Claude Code hooks** — enforcement hook (warns on raw search) + session save hooks (auto-save context on compaction)
-4. **Configures Claude Code allowlist** — adds all Infigraph MCP tools to `~/.claude/settings.local.json` permissions
+Existing integrations remain in place after upgrading.
 
 Then index your projects:
 ```bash
@@ -661,27 +616,13 @@ infigraph index
 infigraph index --full
 ```
 
-Every search, symbol lookup, and code navigation now goes through Infigraph's graph — saving 60-80% of tokens versus raw file reads.
-
 ## Web UI
 
-Infigraph includes a built-in web UI for visual code exploration.
-
-**It starts automatically** when the MCP server launches — open it at:
-
-```
-http://localhost:9749/?path=/your/project
-```
-
-The UI is served by the same `infigraph-mcp` process Claude Code spawns. No separate process needed.
-
-**Multiple Claude sessions:** the first session to start binds port 9749 and serves the UI. All subsequent sessions skip the port bind silently and still get full MCP tool access. The UI stays up as long as at least one session is open.
-
-**From Claude:** ask Claude to open the UI — it can launch a browser or give you the URL for your indexed project.
+Start the local UI explicitly with `infigraph-mcp --ui`. Use a numeric loopback address.
 
 ## Context Compression
 
-MCP tool outputs are compressed automatically to cut agent token use (~70–90%). Fresh install defaults to `summary`. Full design, evals, and edge cases: [docs/CONTEXT-COMPRESSION.md](docs/CONTEXT-COMPRESSION.md).
+MCP tool outputs are compressed automatically to reduce response size. Fresh install defaults to `summary`. Full design, evals, and edge cases: [docs/CONTEXT-COMPRESSION.md](docs/CONTEXT-COMPRESSION.md).
 
 ### Compression levels
 
@@ -763,7 +704,7 @@ For the graph explorer UI separately: `infigraph-mcp --ui --port=9749` (see [Web
 ## Features
 
 ### Core
-- **62 languages** — see full list below
+- **multiple languages** — see full list below
 - **LadybugDB graph database** — columnar embedded graph DB (Kuzu successor), full Cypher including WITH, OPTIONAL MATCH, variable-length paths, mutations
 - **Hybrid search** — BM25 text ranking + Model2Vec neural embeddings (bundled, no network) with tunable alpha
 - **HNSW vector index** — approximate nearest neighbor search for fast similarity queries at scale (~2ms for 500K symbols)
@@ -777,7 +718,7 @@ For the graph explorer UI separately: `infigraph-mcp --ui --port=9749` (see [Web
 - **Multi-repo groups** — group microservice repos, cross-repo Cypher queries, HTTP contracts, cross-service dependency detection
 - **Custom edge types** — extensible relation system: language plugins can define custom edges (DECORATED_BY, SPAWNS, etc.) that persist in the graph
 - **Gitignore-aware** — respects `.gitignore` and `.infigraphignore` patterns during indexing via the `ignore` crate
-- **Learned resolution** — records successful cross-file call resolutions to improve accuracy on subsequent indexes
+- **[Learned resolution](docs/LOCAL-LEARNING.md)** — local indexing can reuse SCIP corrections when the caller fingerprint and target still match
 - **Structured ingestion** — TOML schema-driven data ingestion: define node tables, columns, edges in `.infigraph/structured-schemas/*.toml`. Ingest JSON/YAML files or entire directories. Edges can target the Symbol table with auto-resolution by name or ID. Both Kuzu and CozoDB backends
 - **Named identity sessions** — `save_session` accepts `name` parameter to create named sessions (`named_{name}` IDs). `get_latest_session` accepts `name` to recall by identity. Named sessions stored separately from daily auto-saves
 - **Skeleton annotations** — code skeleton includes quality metrics: `# complexity: N | nesting: N | stmts: N | fan-in: N` on functions/methods. Shared formatting between Kuzu and CozoDB
@@ -919,7 +860,7 @@ max_dead = 20
 ```
 
 ### SCIP Integration (Compiler-grade Enrichment)
-Infigraph natively imports [SCIP](https://sourcegraph.com/blog/announcing-scip) indexes to enrich the graph with precise compiler-grade symbols, types, and cross-file relationships. SCIP indexers are **auto-downloaded** — `infigraph index` detects project languages and fetches the right indexer binaries (with portable runtimes for Node.js, JRE, .NET, Dart, PHP) on first use:
+Infigraph natively imports [SCIP](https://sourcegraph.com/blog/announcing-scip) indexes to enrich the graph with precise compiler-grade symbols, types, and cross-file relationships. Set `INFIGRAPH_AUTO_SCIP=1` to opt into automatic CLI indexer setup or provide an existing index:
 
 ```bash
 # Generate SCIP index with an existing indexer
@@ -978,7 +919,7 @@ infigraph scip-import --index index.scip
 - **Web UI** at localhost:9749 with graph explorer, search, route map, multi-repo groups, contracts
 - **Export** — Neo4j Cypher, GraphML, JSON
 
-## Supported Languages (62)
+## Supported Languages
 
 | Category | Languages |
 |----------|-----------|
@@ -1083,7 +1024,7 @@ infigraph-mcp --ui --port=9749
 | `group_query` | Cross-repo Cypher query |
 | `group_sync` | Extract HTTP contracts across repos |
 | `group_contracts` | List discovered contracts |
-| `group_deps` | Cross-service HTTP dependency detection |
+| `group_deps` | Cross-service dependencies including inferred MCP tool calls |
 | `group_link` | Link cross-service deps as CALLS_SERVICE edges |
 | **Pipeline Plugins** | |
 | `pipeline_deps` | Dependency edges between pipelines — source/destination table overlap lineage |
@@ -1300,9 +1241,21 @@ Visit `http://localhost:4000/infigraph/` to view the site.
 
 See [docs/README.md](docs/README.md) for detailed documentation setup instructions.
 
+### Feature guides
+
+| I want to… | Guide |
+|---|---|
+| Check watcher readiness, disambiguate Python symbols and verify draft answers | [Local watchers and answer verification](docs/WATCHERS-AND-VERIFICATION.md) |
+| Reuse compiler corrections and check whether a saved pattern is eligible | [Local learning from SCIP](docs/LOCAL-LEARNING.md) |
+| Choose code, documents or sessions and control the context budget | [LM2 retrieval](docs/LM2-RETRIEVAL.md) |
+| Trace callers, callees and impact across HTTP, MCP tools and Kafka topics | [Cross-repository dependencies](docs/GROUP-DEPENDENCIES.md) |
+| Connect Go route helpers to TypeScript and React Native clients | [HTTP route linking](docs/GROUP-API-LINKS.md) |
+| Set up Docling and migrate local, remote or Confluence content | [Document extraction and upgrades](docs/PDF-EXTRACTION.md) |
+| Test correction replay and measure evidence quality and token usage | [Learning and retrieval validation](docs/FEATURE-VALIDATION.md) |
+
 ### Technical Deep Dives
 
-- **[Code Parsing](docs/CODE-PARSING.md)** — How source code is parsed, symbols extracted, relationships mapped, and the graph built. Covers tree-sitter parsing, the grammar plugin system, all 62 languages, edge types, Kùzu storage, incremental indexing, embeddings, search, watch mode, route/contract extraction, and multi-repo groups.
+- **[Code Parsing](docs/CODE-PARSING.md)** — How source code is parsed, symbols extracted, relationships mapped, and the graph built. Covers tree-sitter parsing, the grammar plugin system, all multiple languages, edge types, Kùzu storage, incremental indexing, embeddings, search, watch mode, route/contract extraction, and multi-repo groups.
 - **[Document Indexing](docs/DOCUMENT-INDEXING.md)** — How documents are discovered, extracted, chunked, linked, and searched. Covers all supported formats (Markdown, PDF, DOCX, PPTX, XLSX, HTML, RTF, XML), BFS crawling, link classification, cross-repo document linking, DocStore schema, hybrid search, and watch mode.
 - **[Context Compression](docs/CONTEXT-COMPRESSION.md)** — How tool outputs are compressed (70–90% token savings): levels, config/`INFIGRAPH_*` env vars, optional kompress, session dedup, budget-aware `auto`, quality monitoring. Quick how-to also in [Context Compression](#context-compression) above.
 

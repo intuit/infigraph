@@ -62,7 +62,9 @@ function Cleanup-OldBinaries {
 function Install-Prebuilt {
     Write-Host "Checking for pre-built binary..."
 
-    $downloadPath = "$env:TEMP\$ASSET"
+    $downloadDir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+    New-Item -ItemType Directory -Path $downloadDir | Out-Null
+    $downloadPath = Join-Path $downloadDir $ASSET
 
     if ($GHE_HOST -eq "github.com") {
         # Public GitHub: direct download, no gh CLI needed
@@ -103,13 +105,16 @@ function Install-Prebuilt {
         gh release download $releaseTag `
             --repo "$GHE_HOST/$GHE_OWNER/$GHE_REPO" `
             --pattern $ASSET `
-            --dir $env:TEMP `
+            --dir $downloadDir `
             --clobber 2>$null
         if ($LASTEXITCODE -ne 0) {
             Write-Host "No binary for $TARGET in release $releaseTag."
             return $false
         }
     }
+
+    gh attestation verify $downloadPath --repo "$GHE_HOST/$GHE_OWNER/$GHE_REPO" --source-ref "refs/tags/$releaseTag" --signer-workflow "$GHE_OWNER/$GHE_REPO/.github/workflows/release.yml"
+    if ($LASTEXITCODE -ne 0) { throw "Release verification failed" }
 
     New-Item -ItemType Directory -Force -Path $INSTALL_DIR | Out-Null
 
@@ -175,29 +180,12 @@ function Install-FromSource {
 }
 
 # Main flow
-$prebuiltOk = Install-Prebuilt
-if (-not $prebuiltOk) {
+if ($env:INFIGRAPH_BUILD_FROM_SOURCE -eq "1") {
     Install-FromSource
+} elseif (-not (Install-Prebuilt)) {
+    throw "Unable to install verified release"
 }
-
-# Add to user PATH if not already present
-$userPath = [Environment]::GetEnvironmentVariable("PATH", "User")
-if ($userPath -notlike "*$INSTALL_DIR*") {
-    [Environment]::SetEnvironmentVariable("PATH", "$userPath;$INSTALL_DIR", "User")
-    $env:PATH = "$env:PATH;$INSTALL_DIR"
-    Write-Host "Added $INSTALL_DIR to user PATH."
-    Write-Host "Restart your shell for the PATH change to take effect in new terminals."
-}
-
-# Register MCP + primary search
-Write-Host ""
-$infigraphExe = "$INSTALL_DIR\infigraph.exe"
-if (Test-Path $infigraphExe) {
-    Write-Host "Registering as primary search for AI agents..."
-    & $infigraphExe install
-}
-
-Write-Host ""
+Write-Host "Add $INSTALL_DIR to PATH if needed. Optional MCP setup: infigraph install --agent <name>"
 Write-Host "=============================="
 Write-Host "Infigraph installed!"
 Write-Host "=============================="
@@ -209,5 +197,5 @@ Write-Host "  infigraph index --full       # Full reindex from scratch"
 Write-Host "  infigraph search 'query'     # Search indexed code"
 Write-Host ""
 Write-Host "Manage installation:"
-Write-Host "  infigraph update             # Refresh after rebuild"
+Write-Host "  infigraph update             # Verify and install latest release"
 Write-Host "  infigraph uninstall          # Remove all configs"

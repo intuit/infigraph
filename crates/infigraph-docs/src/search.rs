@@ -103,7 +103,7 @@ pub fn hybrid_doc_search(
 ) -> Result<Vec<DocSearchResult>> {
     #[cfg(feature = "remote")]
     if is_remote_mode() {
-        return hybrid_doc_search_remote(query, store, limit, alpha);
+        return hybrid_doc_search_remote(query, store, root, limit, alpha);
     }
     hybrid_doc_search_in_dir(query, store, &root.join(".infigraph"), limit, alpha)
 }
@@ -262,10 +262,19 @@ fn is_remote_mode() -> bool {
 fn hybrid_doc_search_remote(
     query_str: &str,
     store: &dyn DocBackend,
+    root: &Path,
     limit: usize,
     alpha: f32,
 ) -> Result<Vec<DocSearchResult>> {
-    let chunks = store.get_all_chunks()?;
+    let namespace = infigraph_core::multi::Registry::load()?
+        .resolve_repo_namespace(root)
+        .filter(|ns| !ns.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("Remote document search requires a registered repository namespace")
+        })?;
+    let prefix = format!("{namespace}/");
+    let mut chunks = store.get_all_chunks()?;
+    chunks.retain(|(id, _)| id.starts_with(&prefix));
     if chunks.is_empty() {
         return Ok(Vec::new());
     }
@@ -339,6 +348,9 @@ fn hybrid_doc_search_remote(
         .filter_map(|(idx, score, bm25, vec_s)| {
             let chunk_id = &chunks[idx].0;
             let detail = detail_map.get(chunk_id.as_str())?;
+            if !detail.doc_file.starts_with(&prefix) {
+                return None;
+            }
             Some(DocSearchResult {
                 chunk_id: chunk_id.clone(),
                 doc_file: detail.doc_file.clone(),

@@ -365,47 +365,17 @@ pub fn detect_cross_service_deps(
 
     // Shared-package detection: match each member's manifest deps against
     // other members' package names.
-    let mut pkg_name_to_service: HashMap<String, String> = HashMap::new();
-    for repo_name in &group.repos {
-        if let Some(entry) = registry.repos.get(repo_name) {
-            if let Some(pkg) = crate::manifest::extract_package_name(&entry.path) {
-                pkg_name_to_service.insert(pkg, repo_name.clone());
-            }
-        }
-    }
-    if !pkg_name_to_service.is_empty() {
-        for repo_name in &group.repos {
-            if let Some(entry) = registry.repos.get(repo_name) {
-                // Only queries the graph below — empty registry, no parsing needed.
-                if let Ok(mut prism) = Infigraph::open(&entry.path, LanguageRegistry::new()) {
-                    if prism.init().is_ok() {
-                        if let Some(backend) = prism.backend() {
-                            if let Ok(member_deps) = crate::manifest::query_deps(backend) {
-                                for dep in &member_deps {
-                                    if let Some(target_svc) = pkg_name_to_service.get(&dep.name) {
-                                        if target_svc != repo_name {
-                                            deps.push(CrossServiceDep {
-                                                caller_service: repo_name.clone(),
-                                                caller_file: "pyproject.toml".to_string(),
-                                                caller_symbol: "pyproject.toml".to_string(),
-                                                target_service: target_svc.clone(),
-                                                target_method: "SharedPackage".to_string(),
-                                                target_path: format!(
-                                                    "{}@{}",
-                                                    dep.name, dep.version
-                                                ),
-                                                url_found: dep.name.clone(),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let members: Vec<_> = group
+        .repos
+        .iter()
+        .filter_map(|repo| {
+            registry
+                .repos
+                .get(repo)
+                .map(|entry| (repo, entry.path.as_path()))
+        })
+        .collect();
+    deps.extend(package_links(&members));
 
     // MCP config detection: scan YAML/config files for mcp_servers entries
     // with URLs pointing at other services (e.g. ${ASCEND_SVC_URL}/v1/mcp/qb-reports/).
@@ -653,9 +623,10 @@ pub fn link_cross_service_calls(
     group_name: &str,
     build_registry: impl Fn() -> Result<LanguageRegistry>,
 ) -> Result<usize> {
+    let http_links = super::api::refresh(registry, group_name);
     let deps = detect_cross_service_deps(registry, group_name, &build_registry)?;
     if deps.is_empty() {
-        return Ok(0);
+        return Ok(http_links);
     }
 
     // Group deps by caller service
@@ -843,7 +814,7 @@ pub fn link_cross_service_calls(
         }
     }
 
-    Ok(total)
+    Ok(total + http_links)
 }
 
 /// Normalize a route path for matching: strip trailing slash, remove param placeholders.
@@ -1871,40 +1842,59 @@ fn extract_mcp_topic_from_url(url: &str) -> Option<String> {
 /// If repo B depends on a package that repo A publishes, returns a Contract linking them.
 /// Read the published package name from a repo's manifest file.
 pub fn read_published_package_name(root: &Path) -> Option<String> {
-    // Python: pyproject.toml
-    let pyproject = root.join("pyproject.toml");
-    if pyproject.exists() {
-        if let Ok(content) = std::fs::read_to_string(&pyproject) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("name") && trimmed.contains('=') {
-                    let val = trimmed
-                        .split('=')
-                        .nth(1)?
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\'');
-                    if !val.is_empty() {
-                        return Some(val.to_string());
-                    }
+    crate::manifest::extract_package_name(root)
+}
+
+fn package_links(members: &[(&String, &Path)]) -> Vec<CrossServiceDep> {
+    let mut publishers = HashMap::<_, HashSet<&String>>::new();
+    for &(repo, path) in members {
+        for (ecosystem, name) in crate::manifest::published_packages(path) {
+            publishers
+                .entry((ecosystem.to_owned(), name))
+                .or_default()
+                .insert(repo);
+        }
+    }
+    let mut links = Vec::new();
+    for &(repo, path) in members {
+        for file in [
+            "package.json",
+            "Cargo.toml",
+            "pyproject.toml",
+            "requirements.txt",
+            "go.mod",
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+        ] {
+            let Ok(manifest) = crate::manifest::parse_manifest(&path.join(file)) else {
+                continue;
+            };
+            for dep in manifest.deps {
+                let ecosystem = if dep.ecosystem == "gradle" {
+                    "maven".to_owned()
+                } else {
+                    dep.ecosystem
+                };
+                let Some(owners) = publishers.get(&(ecosystem, dep.name.clone())) else {
+                    continue;
+                };
+                if owners.len() != 1 || owners.contains(repo) {
+                    continue;
                 }
+                links.push(CrossServiceDep {
+                    caller_service: repo.clone(),
+                    caller_file: file.to_string(),
+                    caller_symbol: file.to_string(),
+                    target_service: (*owners.iter().next().unwrap()).clone(),
+                    target_method: "SharedPackage".into(),
+                    target_path: format!("{}@{}", dep.name, dep.version),
+                    url_found: dep.name,
+                });
             }
         }
     }
-
-    // Node.js: package.json
-    let package_json = root.join("package.json");
-    if package_json.exists() {
-        if let Ok(content) = std::fs::read_to_string(&package_json) {
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(name) = parsed.get("name").and_then(|v| v.as_str()) {
-                    return Some(name.to_string());
-                }
-            }
-        }
-    }
-
-    None
+    links
 }
 
 #[cfg(test)]
@@ -2130,6 +2120,52 @@ VERSION = "v1.2.3"
             "should find TS constant path, got {:?}",
             paths
         );
+    }
+
+    #[test]
+    fn publisher_scope_and_consumer_files() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let write = |d: &tempfile::TempDir, file: &str, data: &str| {
+            std::fs::write(d.path().join(file), data).unwrap()
+        };
+        write(&a, "go.mod", "module example.org/lib");
+        write(&a,"pom.xml","<project><parent><groupId>org.example</groupId><artifactId>parent</artifactId></parent><artifactId>events</artifactId></project>");
+        write(
+            &b,
+            "go.mod",
+            "module example.org/app\nrequire example.org/lib v1.0.0",
+        );
+        write(
+            &b,
+            "build.gradle.kts",
+            r#"group = "org.example"
+implementation("org.example:events:1.0")"#,
+        );
+        write(&b, "settings.gradle.kts", r#"rootProject.name = "app""#);
+        write(
+            &b,
+            "package.json",
+            r#"{"dependencies":{"example.org/lib":"1.0"}}"#,
+        );
+        write(&a, "build.gradle", "implementation 'org.example:app:1.0'");
+        let names = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let members = [
+            (&names[0], a.path()),
+            (&names[1], b.path()),
+            (&names[2], c.path()),
+        ];
+        let links = package_links(&members);
+        assert_eq!(links.len(), 3);
+        assert!(links
+            .iter()
+            .any(|l| l.caller_file == "go.mod" && l.target_service == "a"));
+        assert!(links
+            .iter()
+            .any(|l| l.caller_file == "build.gradle" && l.target_service == "b"));
+        write(&c, "go.mod", "module example.org/lib");
+        assert_eq!(package_links(&members).len(), 2);
     }
 
     #[test]

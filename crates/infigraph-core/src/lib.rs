@@ -150,6 +150,13 @@ impl Infigraph {
     /// - `kuzu` (default): embedded Kùzu graph DB
     /// - `neo4j`: remote Neo4j sidecar via Bolt (requires `neo4j` feature)
     pub fn init(&mut self) -> Result<()> {
+        let state = self.root.join(".infigraph");
+        std::fs::create_dir_all(&state)?;
+        match std::fs::File::create_new(state.join(".gitignore")) {
+            Ok(mut file) => std::io::Write::write_all(&mut file, b"*\n")?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
         let backend_env = std::env::var("INFIGRAPH_BACKEND").unwrap_or_else(|_| "kuzu".into());
 
         match backend_env.as_str() {
@@ -284,6 +291,28 @@ impl Infigraph {
         self.index_via_backend(backend)
     }
 
+    fn corrections(&self, extractions: &[FileExtraction]) -> Option<learned::LearnedStore> {
+        if extractions.is_empty() || self.namespace.is_some() || self.store().is_none() {
+            return None;
+        }
+        let mut store = learned::LearnedStore::load(&self.root);
+        if store.is_empty() {
+            return None;
+        }
+        // Import and receiver changes invalidate a file/name match. Fail closed for
+        // old patterns lacking a fingerprint until SCIP confirms them again.
+        let hashes: std::collections::HashMap<_, _> = extractions
+            .iter()
+            .map(|ext| (&ext.file, &ext.content_hash))
+            .collect();
+        store.patterns.retain(|p| {
+            p.source_hash
+                .as_ref()
+                .is_some_and(|hash| !hash.is_empty() && hashes.get(&p.source_file) == Some(&hash))
+        });
+        (!store.is_empty()).then_some(store)
+    }
+
     /// Backend-agnostic index path (used for Neo4j and future backends).
     fn index_via_backend(&self, backend: &dyn graph::GraphBackend) -> Result<IndexResult> {
         let files = self.collect_files()?;
@@ -365,7 +394,7 @@ impl Infigraph {
             eprintln!("Resolving: calls + inheritance for {} files", indexed);
         }
         let resolve_stats = backend
-            .resolve_calls(&extractions, None)
+            .resolve_calls(&extractions, self.corrections(&extractions).as_ref())
             .unwrap_or_else(|e| {
                 eprintln!("warning: call resolution failed: {e}");
                 resolve::ResolveStats {
@@ -524,7 +553,7 @@ impl Infigraph {
             backend.upsert_files_bulk(&extractions, existing_hashes.is_empty())?;
         }
         let resolve_stats = backend
-            .resolve_calls(&extractions, None)
+            .resolve_calls(&extractions, self.corrections(&extractions).as_ref())
             .unwrap_or_else(|e| {
                 eprintln!("warning: call resolution failed: {e}");
                 resolve::ResolveStats {

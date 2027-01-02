@@ -45,6 +45,10 @@ jobs:
           path: driver/infigraph-driver.jar
 
   build:
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     name: Build (${{ matrix.target }})
     needs: [create-release, build-driver]
     runs-on: ${{ matrix.os }}
@@ -251,6 +255,11 @@ jobs:
           Compress-Archive -Path infigraph.exe, infigraph-mcp.exe, infigraph-driver.jar, models/, grammars/ -DestinationPath infigraph-${{ matrix.target }}.zip
           echo "ASSET=infigraph-${{ matrix.target }}.zip" >> $env:GITHUB_ENV
 
+      - name: Attest release archive
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ env.ASSET }}
+
       - name: Upload to release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -302,6 +311,8 @@ jobs:
           done
 
       - name: Pack platform packages
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
@@ -313,6 +324,9 @@ jobs:
             ["x86_64-pc-windows-msvc"]="win32-x64"
           )
 
+          for archive in /tmp/release-assets/infigraph-*; do
+            gh attestation verify "$archive" --repo "${{ github.repository }}" --source-ref "${{ github.ref }}" --signer-workflow "${{ github.repository }}/.github/workflows/release.yml"
+          done
           for target in "${!PLATFORM_MAP[@]}"; do
             platform="${PLATFORM_MAP[$target]}"
             dest="npm/platforms/${platform}/bin"
