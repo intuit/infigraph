@@ -3,7 +3,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use notify::{Config, RecursiveMode, Watcher};
+use notify::event::{CreateKind, ModifyKind};
+use notify::{Config, EventKind, RecursiveMode, Watcher};
 
 use crate::{is_document_file, DocIndex};
 
@@ -30,7 +31,7 @@ pub fn watch_docs_with_ready(
     ready();
 
     let debounce = Duration::from_millis(debounce_ms);
-    let mut last_reindex = Instant::now();
+    let mut last_change = Instant::now();
     let mut pending = false;
 
     loop {
@@ -41,7 +42,20 @@ pub fn watch_docs_with_ready(
 
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(Ok(event)) => {
-                if event.paths.iter().any(|p| is_document_file(p)) {
+                // inotify can deliver a directory creation before its recursive
+                // watch is installed, losing the first writes inside that directory.
+                let directory_change = matches!(
+                    event.kind,
+                    EventKind::Create(CreateKind::Folder) | EventKind::Modify(ModifyKind::Name(_))
+                );
+                if event.paths.iter().any(|p| {
+                    is_document_file(p)
+                        || (directory_change
+                            && p.is_dir()
+                            && !p.starts_with(root.join(".infigraph"))
+                            && !p.starts_with(root.join(".git")))
+                }) {
+                    last_change = Instant::now();
                     pending = true;
                 }
             }
@@ -50,7 +64,7 @@ pub fn watch_docs_with_ready(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        if pending && last_reindex.elapsed() >= debounce {
+        if pending && last_change.elapsed() >= debounce {
             eprintln!("[{log_prefix}] document change detected, reindexing...");
             let mut idx = match DocIndex::open(root) {
                 Ok(i) => i,
@@ -90,7 +104,6 @@ pub fn watch_docs_with_ready(
                 }
             }
             pending = false;
-            last_reindex = Instant::now();
         }
     }
 

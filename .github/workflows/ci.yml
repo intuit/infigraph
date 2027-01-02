@@ -70,6 +70,10 @@ jobs:
         run: |
           brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
           echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+      # lbug's Bash downloader extracts the prebuilt Windows archive with unzip.
+      - name: Install unzip for lbug (Windows)
+        if: runner.os == 'Windows'
+        run: choco install unzip --yes --no-progress
       # vcpkg builds OpenSSL from source (~10 min); reuse the installed tree.
       - name: Cache vcpkg OpenSSL (Windows)
         if: runner.os == 'Windows'
